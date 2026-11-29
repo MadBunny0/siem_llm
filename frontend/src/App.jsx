@@ -16,6 +16,7 @@ import { actionRuDescription, actionShortLabel, analysisFromHistory, analysisRes
   from './lib/helpers.js';
 import PipelineStatus from './components/PipelineStatus.jsx';
 import SeverityFactors from './components/SeverityFactors.jsx';
+import SourceZones from './components/SourceZones.jsx';
 import { Severity, Status } from './components/Badges.jsx';
 import AnalysesView from './components/AnalysesView.jsx';
 import NotificationsView from './components/NotificationsView.jsx';
@@ -559,6 +560,12 @@ export default function App({ user, onLogout }) {
                   критичности — база по матрице MITRE + повышения и числовая модель
                   риска §3.3.3, с числами и объяснениями (Incident.severity_factors) */}
               <SeverityFactors factors={incidentDetail?.severity_factors} />
+
+              {/* Правка заказчика №3: «Источники активности» — принадлежность
+                  каждого src_ip по справочнику подсетей (network_zones):
+                  внутрикорпоративная (скрапер и т.п.) или внешняя; аналитик видит
+                  источник атаки без разбора сырых событий */}
+              <SourceZones zones={incidentDetail?.source_zones} />
 
               <div className="status-controls">
                 <label>Изменить статус</label>

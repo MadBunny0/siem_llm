@@ -208,6 +208,30 @@ class CorrelationRule(Base):
 
 
 # ---------------------------------------------------------------------------
+# Сущность NetworkZone — справочник подсетей-источников (правка заказчика
+# №3): по CIDR определяется принадлежность источника активности — аналитик
+# видит зону в карточке, LLM учитывает её в вердикте (внутрикорпоративный
+# легитимный источник → закрыть как разрешённую активность; внешний → блок)
+# ---------------------------------------------------------------------------
+class NetworkZone(Base):
+    __tablename__ = "network_zones"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    cidr: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    # internal — внутрикорпоративная (легитимная активность); external — внешняя
+    zone_type: Mapped[str] = mapped_column(String(16), nullable=False, default="external")
+    owner: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    description: Mapped[str | None] = mapped_column(Text)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+
+
+# ---------------------------------------------------------------------------
 # Сущность Playbook — сценарии автоматизированного реагирования
 # ---------------------------------------------------------------------------
 class Playbook(Base):

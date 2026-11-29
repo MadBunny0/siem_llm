@@ -2337,6 +2337,66 @@ button:focus-visible {
   gap: 10px;
 }
 
+/* ===================== Правка №3: блок «Источники активности» в карточке ===================== */
+/* Принадлежность каждого src_ip по справочнику network_zones: бейдж зоны
+   + адрес + имя зоны. Внутрикорпоративный — нейтральный бейдж, внешний —
+   красный («по умолчанию недоверенный»). */
+.source-zones {
+  padding: 14px 0;
+  border-bottom: 1px solid #192337;
+}
+
+.source-zones > label {
+  display: block;
+  color: #5f6c83;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  margin-bottom: 8px;
+  font-size: 10px;
+}
+
+.source-zones .sz-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.source-zones .sz-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.source-zones .sz-badge {
+  padding: 1px 8px;
+  border-radius: 10px;
+  font-size: 10px;
+  letter-spacing: 0.4px;
+  white-space: nowrap;
+}
+
+.source-zones .sz-badge.sz-internal {
+  background: rgba(64, 150, 106, 0.18);
+  color: #7fc79d;
+  border: 1px solid rgba(64, 150, 106, 0.45);
+}
+
+.source-zones .sz-badge.sz-external {
+  background: rgba(199, 84, 80, 0.16);
+  color: #e08c88;
+  border: 1px solid rgba(199, 84, 80, 0.45);
+}
+
+.source-zones .sz-zone {
+  color: #8b97ab;
+}
+
+.source-zones .sz-empty {
+  color: #5f6c83;
+  font-size: 12px;
+}
+
 .sf-head {
   display: flex;
   align-items: center;

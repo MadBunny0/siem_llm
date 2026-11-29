@@ -17,6 +17,7 @@ def main() -> None:
     _seed_default_assets()
     _seed_default_correlation_rules()
     _seed_default_playbooks()
+    _seed_default_network_zones()
     _seed_validation_policy()
 
 
@@ -70,6 +71,15 @@ def _ensure_schema_updates() -> None:
         "CREATE INDEX IF NOT EXISTS ix_audit_logs_incident_id ON audit_logs (incident_id)",
         "CREATE INDEX IF NOT EXISTS ix_notification_logs_created_at ON notification_logs (created_at)",
         "CREATE INDEX IF NOT EXISTS ix_response_actions_incident_id ON response_actions (incident_id)",
+        # valid_action (правка заказчика №3): новый код пассивной рекомендации
+        # добавляется во ВСЕ существующие строки политики — _seed_validation_policy
+        # создаёт строки только целиком, а существующие БД остались бы со старым
+        # перечнем (DVE заблокировал бы valid_action «не в политике»).
+        # Обратная сторона идемпотентного UPDATE: если оператор вручную удалил
+        # valid_action из политики, при следующем старте он вернётся — для
+        # прототипа допустимо (ограничение в комментарии §3.4)
+        "UPDATE validation_policy SET allowed_actions = (allowed_actions::jsonb || '[\"valid_action\"]'::jsonb)::json "
+        "WHERE NOT (allowed_actions::jsonb @> '[\"valid_action\"]'::jsonb)",
     ]
     with engine.begin() as conn:
         for stmt in statements:
@@ -323,6 +333,57 @@ def _seed_default_correlation_rules() -> None:
                 existing.priority = rule_data.get("priority", 1)
                 existing.mitre_tactic = rule_data.get("mitre_tactic")
                 existing.mitre_technique = rule_data.get("mitre_technique")
+                session.add(existing)
+        session.commit()
+
+
+def _seed_default_network_zones() -> None:
+    """Справочник подсетей-источников (правка заказчика №3, 2026-11-29).
+
+    Для стенда — две записи: внутрикорпоративная (скрапер) и внешняя.
+    Источники, не найденные в справочнике, трактуются как внешние
+    (app/services/network_zones.py) — алиас атакующего 10.174.0.50
+    сознательно не внесён, чтобы сценарии С1/С2 с block_ip не менялись.
+    Правка записей — через Adminer/SQL, как у correlation_rules.
+    """
+    zones = [
+        {
+            "cidr": "10.174.20.0/24",
+            "name": "Внутрикорпоративный скрапер (Web-команда)",
+            "zone_type": "internal",
+            "owner": "Web-команда",
+            "description": (
+                "Внутрикорпоративная подсеть легитимного скрапера/сканера: "
+                "активность с этих адресов разрешена, при алерте — проверить "
+                "и закрыть как разрешённую активность (valid_action), без блокировки"
+            ),
+            "is_active": True,
+        },
+        {
+            "cidr": "45.139.10.0/24",
+            "name": "Внешний сегмент (интернет)",
+            "zone_type": "external",
+            "owner": None,
+            "description": (
+                "Внешняя подсеть за периметром: активность с этих адресов "
+                "не санкционирована, при подтверждённой атаке — блокировка (block_ip)"
+            ),
+            "is_active": True,
+        },
+    ]
+    with SessionLocal() as session:
+        for zone_data in zones:
+            stmt = select(models.NetworkZone).where(models.NetworkZone.cidr == zone_data["cidr"])
+            existing = session.scalar(stmt)
+            if not existing:
+                session.add(models.NetworkZone(**zone_data))
+            elif (
+                existing.zone_type != zone_data["zone_type"]
+                or existing.name != zone_data["name"]
+            ):
+                # актуализация типа/имени у существующей записи (идемпотентный сид)
+                existing.zone_type = zone_data["zone_type"]
+                existing.name = zone_data["name"]
                 session.add(existing)
         session.commit()
 

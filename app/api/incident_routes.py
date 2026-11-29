@@ -25,6 +25,7 @@ from app.services.audit import audit
 from app.services.auth import get_current_user, require_admin
 from app.services.auto_analysis import run_auto_analysis
 from app.services.execution import execute_real_action, undo_incident_real_actions
+from app.services.network_zones import resolve_source_zones
 
 router = APIRouter()
 
@@ -96,7 +97,14 @@ def incident_detail(
 ):
     """Детальная карточка инцидента: события, история анализов, актив (§3.2)."""
     incident = get_incident_or_404(db, incident_id)
-    return IncidentDetailOut.model_validate(incident)
+    detail = IncidentDetailOut.model_validate(incident)
+    # справочник подсетей-источников (правка заказчика №3): distinct src_ip
+    # событий → зона из network_zones; не найденные трактуются как внешние —
+    # блок «Источники активности» в карточке
+    detail.source_zones = resolve_source_zones(
+        db, (event.src_ip for event in incident.events)
+    )
+    return detail
 
 
 @router.patch("/incidents/{incident_id}/status", response_model=IncidentOut)

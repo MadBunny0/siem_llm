@@ -84,6 +84,11 @@ export function resultExecutionBadge(result) {
   if (result?.execution?.executed) return { cls: 'executed-text', text: 'ВЫПОЛНЕНО' };
   if (resultNeedsConfirmation(result)) return { cls: 'badge-pending', text: 'ОЖИДАЕТ' };
   if (result?.execution?.mode === 'manual_run') {
+    if (NON_RUNNABLE_ACTIONS.has(result.action)) {
+      // valid_action: технического запуска нет — инцидент закрывается
+      // оператором штатным флоу (правка заказчика №3)
+      return { cls: 'badge-pending', text: 'К ЗАКРЫТИЮ' };
+    }
     // [17] ручной режим: playbook выполнит оператор кнопкой «▶ Выполнить»
     return { cls: 'badge-pending', text: 'ОЖИДАЕТ ЗАПУСКА' };
   }
@@ -123,17 +128,24 @@ export function initiatedByBadge(analysis) {
 /* ==================== Stage 14: русские описания действий, восстановление из истории ==================== */
 
 // Русские описания действий реагирования — для кнопок, списков и подсказок.
+// valid_action (правка заказчика №3) — пассивная рекомендация «разрешённая
+// активность»: закрыть инцидент без блокировки, технического исполнения нет.
 const ACTION_RU = {
   block_ip: 'Блокировка IP-адреса источника атаки на межсетевом экране',
   disable_account: 'Временная блокировка учётной записи в IdM',
   isolate_host: 'Изоляция узла от сети — карантин EDR',
   collect_evidence: 'Сбор и сохранение доказательств по инциденту',
   monitor: 'Наблюдение за инцидентом без активного вмешательства',
+  valid_action: 'Разрешённая активность (VA) — проверить и закрыть инцидент без блокировки',
 };
 
 export function actionRuDescription(action) {
   return ACTION_RU[action] || 'Действие по сценарию реагирования';
 }
+
+// Действия без технического исполнения (нет AR-команды в Wazuh) — кнопка
+// «Выполнить» в карточке для них не показывается (правка заказчика №3)
+export const NON_RUNNABLE_ACTIONS = new Set(['valid_action']);
 
 // «block_ip, isolate_host» → ['block_ip', 'isolate_host']; не-строка/пусто → [].
 export function recommendedActionCodes(value) {
@@ -208,12 +220,16 @@ export const RESPONSE_ACTION_RU = {
   isolate_host: 'Изоляция узла',
   monitor: 'Наблюдение',
   collect_evidence: 'Сбор артефактов',
+  valid_action: 'Разрешённая активность (VA)',
 };
 
 // [17] Есть ли среди результатов действия, ожидающие ручного запуска
 // оператором (medium/high/critical — playbook не исполнялся автоматически).
+// valid_action не считается: технического запуска у него нет.
 export function resultsAwaitManualRun(results) {
-  return (results || []).some(r => r?.execution?.mode === 'manual_run');
+  return (results || []).some(
+    r => r?.execution?.mode === 'manual_run' && !NON_RUNNABLE_ACTIONS.has(r?.action)
+  );
 }
 
 // Может ли текущий пользователь вручную запустить одобренное DVE действие:
@@ -224,6 +240,10 @@ export function resultsAwaitManualRun(results) {
 // на закрытом инциденте (incidentClosed) запуск запрещён целиком.
 export function canRunAction(result, { isAdmin = false, username = null, ownerUsername = null, incidentClosed = false } = {}) {
   if (!result?.action) return false;
+  // valid_action (правка №3) — пассивная рекомендация без технического
+  // исполнения (нет AR-команды): кнопки запуска у неё нет, закрытие инцидента
+  // оператор делает штатным флоу закрытия
+  if (NON_RUNNABLE_ACTIONS.has(result.action)) return false;
   if (result?.execution?.run_manually === true) return false;
   if (incidentClosed) return false;
   if (resultNeedsConfirmation(result)) return false;
@@ -352,6 +372,7 @@ const ACTION_SHORT_RU = {
   isolate_host: 'Изолировать узел',
   block_ip: 'Блокировать IP',
   disable_account: 'Отключить учётную запись',
+  valid_action: 'Закрыть как VA',
 };
 
 export function actionShortLabel(action) {
