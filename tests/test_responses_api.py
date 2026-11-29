@@ -191,11 +191,12 @@ def test_responses_state_aggregates_active(client, db_session):
     assert len(items) == 1
     assert items[0]["asset"] == "mail-prod-01"
     assert items[0]["incident_id"] == incident_a.id
-    # действия в порядке исполнения; у пассивного monitor цели нет
+    # действия в порядке исполнения; цель monitor — номер инцидента
+    # (файл мониторинга на ВМ именуется по нему, правка №3 2026-11-29)
     assert [a["action"] for a in items[0]["actions"]] == ["block_ip", "monitor"]
     assert items[0]["actions"][0]["target"] == "192.168.56.102"
     assert items[0]["actions"][0]["by"] == "soc_lead"
-    assert items[0]["actions"][1]["target"] is None
+    assert items[0]["actions"][1]["target"] == str(incident_a.id)
 
 
 def test_responses_state_empty(client, db_session):

@@ -284,6 +284,22 @@ def _seed_default_correlation_rules() -> None:
             "mitre_technique": "T1190",
         },
         {
+            # T1595 Разведка периметра (скан). Единственное правило с LOW-базой
+            # (reconnaissance — матрица критичности): даёт low-инциденты для
+            # демонстрации автоанализа/автозакрытия (AUTO_ANALYSIS/AUTO_CLOSE_LEVELS)
+            "name": "recon_scan",
+            "description": "T1595 Разведка периметра: сканирование и сбор информации о ресурсах",
+            "conditions": [
+                {"field": "event_type", "operator": "like", "value": "recon"},
+            ],
+            "time_window_minutes": 5,
+            "min_events": 1,
+            "priority": 1,
+            "is_active": True,
+            "mitre_tactic": "reconnaissance",
+            "mitre_technique": "T1595",
+        },
+        {
             # T1204 Выполнение с участием пользователя (запуск вредоносного ПО)
             "name": "malware_detection",
             "description": "T1204 Вредоносное ПО: обнаружение вредоносной активности или выполнения",

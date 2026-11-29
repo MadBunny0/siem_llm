@@ -322,14 +322,18 @@ def test_analysis_context_curated_ecs_and_events_total(client, db_session, engin
 def test_manual_playbook_execution_for_high(client, db_session, engine, monkeypatch):
     """stage-17/23: для инцидента high анализ только рекомендует (manual_run),
     действие выполняет оператор через POST /execute-action — stage-23:
-    исполнение всегда реальное (collect_evidence — пассивное, снимок без
-    Wazuh API). Анализ выполняется в фоне (stage-18): POST /analyze отвечает
-    scheduled, результат — в БД."""
+    исполнение всегда реальное. collect_evidence теперь физическое
+    (правка заказчика 2026-11-29): AR-команда !collect-evidence.sh на ВМ
+    актива + внутренний снимок. Анализ выполняется в фоне (stage-18): POST
+    /analyze отвечает scheduled, результат — в БД."""
     from sqlalchemy.orm import sessionmaker
 
-    from app.models import Analysis
+    from app.models import Analysis, Asset
 
     seed_rule(db_session)
+    # актив с агентом (wazuh_mock знает test-host) — иначе real-режим вернёт no_target
+    db_session.add(Asset(name="test-host", type="server", criticality="high"))
+    db_session.commit()
     incident_id = client.post(f"{API}/ingest/wazuh", json=make_alert()).json()["incident_id"]
 
     async def fake_analyze(context):
@@ -358,10 +362,11 @@ def test_manual_playbook_execution_for_high(client, db_session, engine, monkeypa
     assert run.status_code == 200
     body = run.json()
     assert body["validation"]["approved"] is True
-    # stage-23: collect_evidence — пассивное действие, снимок собирается
-    # без вызова Wazuh API
+    # collect_evidence физическое (правка №3, 2026-11-29): AR-команда на ВМ
+    # актива + внутренний снимок в реакции
     assert body["execution"]["executed"] is True
     assert body["execution"]["mode"] == "real"
+    assert body["execution"]["targets"][0]["command"] == "!collect-evidence.sh"
 
 
 def test_analyze_incident_llm_unavailable(client, db_session, engine, monkeypatch):
@@ -1770,3 +1775,28 @@ def test_analysis_context_includes_source_zones(client, db_session, engine, monk
     assert first_result["action"] == "valid_action"
     assert first_result["validation"]["approved"] is True
     assert first_result["validation"]["action"] == "valid_action"
+
+
+def test_low_incident_recon_rule(client, db_session):
+    """Low-алерт (сценарий 8): recon-событие на некритичном активе → инцидент
+    severity=low — тактика reconnaissance даёт low-базу матрицы, актив
+    wks-finance-12 (medium) не эскалирует."""
+    from app.models import CorrelationRule
+
+    db_session.add(CorrelationRule(
+        name="recon_rule_test", description="тест разведки",
+        conditions=[{"field": "event_type", "operator": "like", "value": "recon"}],
+        time_window_minutes=5, min_events=1, priority=1, is_active=True,
+        mitre_tactic="reconnaissance", mitre_technique="T1595",
+    ))
+    db_session.commit()
+
+    resp = client.post(f"{API}/ingest/wazuh", json=make_alert(
+        rule={"level": 3, "description": "test", "groups": ["reconnaissance"]},
+        agent={"id": "002", "name": "wks-finance-12"},
+        data={"srcip": "45.139.10.77"},
+    ))
+    body = resp.json()
+    assert body["correlated"] is True
+    assert body["rule"] == "recon_rule_test"
+    assert body["severity"] == "low"

@@ -654,3 +654,32 @@ describe('structuredAnalysis — структурированные поля в�
     expect(structuredAnalysis({ response_raw: 42 }).summary).toBe('');
   });
 });
+
+describe('правка №3: valid_action — разрешённая активность', () => {
+  const approvedValidAction = {
+    action: 'valid_action',
+    validation: { approved: true, action: 'valid_action' },
+    execution: { executed: false, mode: 'manual_run', action: 'valid_action' },
+  };
+
+  it('actionRuDescription / actionShortLabel — русские подписи', () => {
+    expect(actionRuDescription('valid_action')).toBe('Разрешённая активность (VA) — проверить и закрыть инцидент без блокировки');
+    expect(actionShortLabel('valid_action')).toBe('Закрыть как VA');
+  });
+
+  it('canRunAction — кнопки запуска нет: технического исполнения не существует', () => {
+    expect(canRunAction(approvedValidAction, { isAdmin: true })).toBe(false);
+    expect(canRunAction(approvedValidAction, { isAdmin: false, username: 'soc_lead' })).toBe(false);
+  });
+
+  it('resultExecutionBadge — «К ЗАКРЫТИЮ» вместо «ОЖИДАЕТ ЗАПУСКА»', () => {
+    expect(resultExecutionBadge(approvedValidAction).text).toBe('К ЗАКРЫТИЮ');
+  });
+
+  it('resultsAwaitManualRun — valid_action не считается ожидающим запуска', () => {
+    expect(resultsAwaitManualRun([approvedValidAction])).toBe(false);
+    expect(resultsAwaitManualRun([
+      { action: 'block_ip', validation: { approved: true }, execution: { mode: 'manual_run' } },
+    ])).toBe(true);
+  });
+});
