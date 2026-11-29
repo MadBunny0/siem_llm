@@ -20,16 +20,19 @@ from app.models import ValidationPolicy
 CONFIRMATION_REQUIRED_ACTIONS = {"block_ip", "disable_account", "isolate_host"}
 
 # Действия, допустимые без зарегистрированного playbook (не меняют инфраструктуру)
-PASSIVE_ACTIONS = {"monitor", "collect_evidence"}
+# valid_action (правка заказчика №3) — «разрешённая активность»: LLM рекомендует
+# закрыть инцидент без блокировки, источник из внутренней зоны справочника
+# network_zones; технического исполнения не имеет
+PASSIVE_ACTIONS = {"monitor", "collect_evidence", "valid_action"}
 
 # Встроенная политика — seed для validation_policy и fallback без БД
 ALLOWED_ACTIONS = {
-    "low": {"monitor", "collect_evidence"},
-    "medium": {"monitor", "collect_evidence"},
-    "high": {"monitor", "collect_evidence", "isolate_host", "block_ip"},
+    "low": {"monitor", "collect_evidence", "valid_action"},
+    "medium": {"monitor", "collect_evidence", "valid_action"},
+    "high": {"monitor", "collect_evidence", "isolate_host", "block_ip", "valid_action"},
     "critical": {
         "monitor", "collect_evidence", "isolate_host",
-        "block_ip", "disable_account"
+        "block_ip", "disable_account", "valid_action"
     },
 }
 

@@ -78,3 +78,29 @@ def test_policy_fallback_without_db():
 
     result = validate_recommendation("medium", {"recommended_action": "collect_evidence"})
     assert result["approved"] is True
+
+
+def test_valid_action_passive_approved_all_levels():
+    """valid_action (правка №3) — пассивная рекомендация «разрешённая
+    активность»: разрешена политикой на всех уровнях, не требует playbook
+    и не требует подтверждения даже на критическом активе."""
+    for severity in ("low", "medium", "high", "critical"):
+        result = validate_recommendation(
+            severity, {"recommended_action": "valid_action"}, playbook_found=False
+        )
+        assert result["approved"] is True, severity
+        assert result["action"] == "valid_action"
+        assert result.get("requires_confirmation") is not True
+
+
+def test_valid_action_no_confirmation_on_critical_asset():
+    """Критический актив не переводит valid_action в ожидание подтверждения:
+    технического исполнения нет — подтверждать нечего."""
+    result = validate_recommendation(
+        "critical",
+        {"recommended_action": "valid_action"},
+        asset_criticality="critical",
+        playbook_found=False,
+    )
+    assert result["approved"] is True
+    assert result.get("requires_confirmation") is not True

@@ -23,6 +23,7 @@ from app.config import settings
 from app.models import Analysis, Incident
 from app.services.audit import audit
 from app.services.llm import render_full_prompt
+from app.services.network_zones import resolve_source_zones
 from app.services.notification import notify_analyst
 
 
@@ -341,6 +342,13 @@ async def _run_incident_analysis(
         # всего событий в инциденте: в контекст попадают последние 12 — модель
         # должна знать, что перед ней часть доказательств, а не весь набор
         "events_total": len(incident.events),
+        # справочник принадлежности источников (правка заказчика №3): по каждому
+        # distinct src_ip — зона из network_zones (internal — легитимная активность,
+        # external/не найден — внешний). Промпт требует подсветить internal-источник
+        # в summary и рекомендовать valid_action вместо блокировки
+        "source_zones": resolve_source_zones(
+            db, (e.src_ip for e in incident.events)
+        ),
         # рекомендации из самих событий (raw_data) — промпт просит учитывать
         # их в рекомендациях для дальнейших действий
         "recommendations": _event_recommendations(context_events),

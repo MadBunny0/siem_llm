@@ -146,6 +146,19 @@ class EventOut(BaseModel):
     raw_message: str | None = None
 
 
+class SourceZoneOut(BaseModel):
+    """Зона источника активности по справочнику network_zones (правка №3).
+
+    zone_name/cidr = None — источник не найден в справочнике (трактуется
+    как внешний, «по умолчанию недоверенный»).
+    """
+
+    src_ip: str
+    zone_type: str
+    zone_name: str | None = None
+    cidr: str | None = None
+
+
 class IncidentDetailOut(IncidentOut):
     """Детальная карточка инцидента: события, история анализов, актив (§3.2)."""
 
@@ -159,6 +172,10 @@ class IncidentDetailOut(IncidentOut):
     # критичности» в карточке; None у инцидентов до stage-22 (заполняется
     # при ingest / добавлении события)
     severity_factors: dict | None = None
+    # источники активности по справочнику подсетей (правка заказчика №3):
+    # блок «Источники активности» в карточке — аналитик видит принадлежность
+    # src_ip (внутрикорпоративный скрапер / внешний)
+    source_zones: list[SourceZoneOut] = []
 
 
 class IncidentStatusIn(BaseModel):

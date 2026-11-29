@@ -1686,3 +1686,87 @@ def test_closed_incident_allows_only_reopen(client, db_session, engine, monkeypa
     resp = client.post(f"{base}/analyze")
     assert resp.status_code == 200
     assert resp.json()["analysis"] == {"scheduled": True}
+
+
+# ---------------------------------------------------------------------------
+# Правка заказчика №3 (2026-11-29): справочник подсетей-источников
+# ---------------------------------------------------------------------------
+
+def test_incident_detail_source_zones(client, db_session):
+    """GET /incidents/{id} отдаёт source_zones: distinct src_ip событий →
+    зона из network_zones; источник вне справочника — external («по умолчанию
+    недоверенный»)."""
+    from app.models import NetworkZone
+
+    db_session.add(NetworkZone(cidr="10.174.20.0/24", name="Внутрикорпоративный скрапер (Web-команда)", zone_type="internal"))
+    db_session.add(NetworkZone(cidr="45.139.10.0/24", name="Внешний сегмент (интернет)", zone_type="external"))
+    seed_rule(db_session)
+
+    incident_id = client.post(
+        f"{API}/ingest/wazuh",
+        json=make_alert(data={"srcip": "10.174.20.15", "dstuser": "root"}),
+    ).json()["incident_id"]
+    # событие того же актива в корреляционном окне — второй источник
+    client.post(
+        f"{API}/ingest/wazuh",
+        json=make_alert(data={"srcip": "10.174.0.50", "dstuser": "root"}),
+    )
+
+    detail = client.get(f"{API}/incidents/{incident_id}").json()
+    zones = {z["src_ip"]: z for z in detail["source_zones"]}
+    assert zones["10.174.20.15"]["zone_type"] == "internal"
+    assert zones["10.174.20.15"]["zone_name"] == "Внутрикорпоративный скрапер (Web-команда)"
+    assert zones["10.174.20.15"]["cidr"] == "10.174.20.0/24"
+    # алиас атакующего (сеть ВМ не внесена в справочник) — внешний
+    assert zones["10.174.0.50"] == {
+        "src_ip": "10.174.0.50",
+        "zone_type": "external",
+        "zone_name": None,
+        "cidr": None,
+    }
+
+
+def test_analysis_context_includes_source_zones(client, db_session, engine, monkeypatch):
+    """Контекст LLM-анализа содержит source_zones (правка №3): модель видит
+    принадлежность источников и подсвечивает internal в разборе."""
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models import Analysis, NetworkZone
+
+    session_test = sessionmaker(bind=engine)
+    with session_test() as s:
+        s.add(NetworkZone(cidr="10.174.20.0/24", name="Внутрикорпоративный скрапер (Web-команда)", zone_type="internal"))
+        s.commit()
+
+    seed_rule(db_session)
+    incident_id = client.post(
+        f"{API}/ingest/wazuh",
+        json=make_alert(data={"srcip": "10.174.20.15", "dstuser": "root"}),
+    ).json()["incident_id"]
+
+    captured = {}
+
+    async def fake_analyze(context):
+        captured.update(context)
+        return {
+            "description": "Разрешённая активность",
+            "attack_type": "monitor",
+            "confidence": 0.8,
+            "explanation": "Источник из внутренней зоны",
+            "recommended_action": "valid_action",
+        }
+
+    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.db.SessionLocal", session_test)
+    client.post(f"{API}/incidents/{incident_id}/analyze")
+
+    zones = {z["src_ip"]: z for z in captured["source_zones"]}
+    assert zones["10.174.20.15"]["zone_type"] == "internal"
+
+    # valid_action проходит DVE пассивно: одобрен, без исполнения
+    analyses = db_session.query(Analysis).filter_by(incident_id=incident_id).all()
+    assert len(analyses) == 1
+    first_result = analyses[0].response_raw["results"][0]
+    assert first_result["action"] == "valid_action"
+    assert first_result["validation"]["approved"] is True
+    assert first_result["validation"]["action"] == "valid_action"
