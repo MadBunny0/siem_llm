@@ -99,7 +99,7 @@ curl http://localhost:8000/api/v1/health
 ```bash
 curl -X POST http://localhost:8000/api/v1/ingest/wazuh \
   -H 'Content-Type: application/json' \
-  -d '{"timestamp":"2026-11-05T10:00:00.000+0000","rule":{"level":10,"description":"sshd: authentication failed","groups":["authentication_failed"]},"agent":{"id":"001","name":"mail-prod-01"},"data":{"srcip":"192.168.56.102","dstuser":"admin"},"full_log":"Failed password for admin from 192.168.56.102 port 22 ssh2"}'
+  -d '{"timestamp":"2026-11-05T10:00:00.000+0000","rule":{"level":10,"description":"sshd: authentication failed","groups":["authentication_failed"]},"agent":{"id":"001","name":"mail-prod-01"},"data":{"srcip":"10.174.0.50","dstuser":"admin"},"full_log":"Failed password for admin from 10.174.0.50 port 22 ssh2"}'
 ```
 
 Получение инцидентов:
