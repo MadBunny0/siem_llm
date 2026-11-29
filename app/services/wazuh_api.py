@@ -19,7 +19,7 @@
 
 Формат аргументов PUT /active-response (Wazuh 4.7.4, verified live):
   PUT /active-response?agents_list=001  body: {"command": "block-ip",
-  "arguments": ["add", "192.168.56.101"]}
+  "arguments": ["add", "10.174.0.50"]}
 Аргументы приходят скрипту на агенте как позиционные параметры (порядок
 может искажаться менеджером) — AR-скрипты сканируют все аргументы,
 см. wazuh/ar/*.sh.
