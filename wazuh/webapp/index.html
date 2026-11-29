@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Каталог оборудования — Корпоративный портал</title>
+<style>
+  body { font-family: sans-serif; background: #f2f4f8; margin: 0; }
+  header { background: #1c2b45; color: #fff; padding: 14px 24px; }
+  main { max-width: 720px; margin: 24px auto; background: #fff; border-radius: 10px; padding: 20px 28px; box-shadow: 0 2px 8px rgba(0,0,0,.08); }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .id-line { color: #445; margin-bottom: 14px; }
+  ul { line-height: 1.7; }
+  .requested { background: #eef6ff; border: 1px solid #bcd8f5; border-radius: 8px; padding: 10px 14px; margin-top: 16px; word-break: break-all; }
+</style>
+</head>
+<body>
+<header><h1>Корпоративный портал — Каталог оборудования</h1></header>
+<main>
+  <div class="id-line">Демо-ресурс стенда SIEM+LLM (mail-prod-01, nginx, static)</div>
+  <ul>
+    <li><b>1</b> — Сервер почтовый mail-prod-01</li>
+    <li><b>2</b> — СУБД PostgreSQL db-primary-01</li>
+    <li><b>3</b> — Межсетевой экран fw-edge-01</li>
+    <li><b>4</b> — АРМ финансового отдела wks-finance-12</li>
+    <li><b>5</b> — Веб-сервер app-web-01</li>
+  </ul>
+  <div class="requested" id="requested">Параметр запроса не передан (/?id=N)</div>
+  <script>
+    // Демо-приложение: «показывает запись» по параметру id — отражает значение
+    // на страницу (как уязвимый к SQLi учебный ресурс; реальной БД нет)
+    var id = new URLSearchParams(location.search).get('id');
+    if (id) {
+      document.getElementById('requested').textContent = 'Запрошенная запись (id=' + id + ')';
+    }
+  </script>
+</main>
+</body>
+</html>
