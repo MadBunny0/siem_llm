@@ -15,10 +15,15 @@
   на ВМ → результат + запись ResponseAction (аргументы отката — в
   metadata_json) + аудит.
 
-Действия, не требующие цели (PASSIVE_ACTIONS): monitor фиксирует наблюдение
-аудитом; collect_evidence делает внутренний снимок инцидента (события +
-анализы). Снимок состояния ВМ удалён вместе с агентами-эмуляторами stage-20
-(удаление авторизовано пользователем 2026-11-05).
+Действия, не требующие цели-нарушителя (PASSIVE_ACTIONS в DVE): monitor и
+collect_evidence исполняются на самой ВМ актива через AR-скрипты
+monitor-incident.sh / collect-evidence.sh — мониторинг ведёт ФАЙЛ на ВМ
+(/var/ossec/siem-monitor/monitor-<инцидент>.log, 10 минут снимков соединений),
+сбор доказательств создаёт ФАЙЛ-БАНДЛ (/var/ossec/evidence/...). Цель обоих —
+номер инцидента (именованные файлы), физический эффект оператор проверяет
+по SSH. Ранее обе ветки были «бумажными» (только аудит) — физические эффекты
+добавлены по правке заказчика 2026-11-29; внутренний снимок инцидента
+(события + анализы) остаётся дополнением к бандлу в collect_evidence.
 
 Активные записи ResponseAction (mode=real, без undone_at) видны во вкладке
 «Реакции (ВМ)» (GET /responses/state) и отменяются обратными AR-командами
@@ -54,6 +59,10 @@ WAZUH_AR_COMMANDS = {
     "block_ip": ("!block-ip.sh", "add", "delete"),
     "disable_account": ("!lock-account.sh", "lock", "unlock"),
     "isolate_host": ("!isolate-host.sh", "add", "delete"),
+    # правка заказчика (2026-11-29): физические эффекты для «пассивных»
+    # playbook — файл мониторинга и бандл доказательств на ВМ актива
+    "monitor": ("!monitor-incident.sh", "start", "stop"),
+    "collect_evidence": ("!collect-evidence.sh", "collect", "seal"),
 }
 
 
@@ -70,18 +79,25 @@ def _incident_context(incident: Incident) -> dict:
         "src_ip": src_ip,
         "user": user,
         "asset_name": incident.asset.name if incident.asset else None,
+        # цель monitor/collect_evidence: файлы на ВМ именуются по инциденту
+        "incident_id": incident.id,
     }
 
 
 def _action_target(action: str, context: dict) -> str | None:
     """Цель действия из событий инцидента: block_ip ← src_ip,
-    disable_account ← user, isolate_host ← имя актива. None — данных нет."""
+    disable_account ← user, isolate_host ← имя актива,
+    monitor/collect_evidence ← номер инцидента (именованные файлы на ВМ).
+    None — данных нет."""
     if action == "block_ip":
         return context.get("src_ip")
     if action == "disable_account":
         return context.get("user")
     if action == "isolate_host":
         return context.get("asset_name")
+    if action in ("monitor", "collect_evidence"):
+        incident_id = context.get("incident_id")
+        return str(incident_id) if incident_id is not None else None
     return None
 
 
@@ -136,40 +152,11 @@ def execute_real_action(
     result = _playbook_result(action, playbook)
     context = _incident_context(incident)
 
-    # --- PASSIVE-действия: цель и менеджер не требуются --------------------
-    if action == "monitor":
-        result["executed"] = True
-        result["result"] = (
-            "Инцидент взят под наблюдение: повторные события фиксируются "
-            "в журнале аудита; состояние инфраструктуры не изменяется"
-        )
-        _save_response_action(db, incident, action, result, context, requested_by, playbook)
-        audit(
-            "real_action_executed",
-            {"action": action, "mode": "real", "passive": True, "by": requested_by},
-            db=db,
-            incident_id=incident.id,
-        )
-        return result
-
-    if action == "collect_evidence":
-        snapshot = _collect_incident_snapshot(db, incident)
-        result["executed"] = True
-        result["result"] = (
-            "Доказательства собраны: снимок событий и анализов инцидента "
-            "сохранён в карточке"
-        )
-        result["snapshot"] = snapshot
-        _save_response_action(db, incident, action, result, context, requested_by, playbook)
-        audit(
-            "real_action_executed",
-            {"action": action, "mode": "real", "passive": True, "by": requested_by},
-            db=db,
-            incident_id=incident.id,
-        )
-        return result
-
     # --- Активные действия: AR-команда через менеджера ---------------------
+    # monitor и collect_evidence тоже физические (правка заказчика 2026-11-29):
+    # monitor-incident.sh ведёт файл мониторинга на ВМ, collect-evidence.sh
+    # создаёт бандл доказательств. Цель обоих — номер инцидента (именованные
+    # файлы), CONFIRMATION_REQUIRED не задействован (безопасные операции).
     command, verb, _undo_verb = WAZUH_AR_COMMANDS.get(action, (None, None, None))
     if command is None:
         result["reason"] = "unsupported_action"
@@ -259,11 +246,29 @@ def execute_real_action(
         entry["executed"] = True
         entry["response"] = response
         result["executed"] = True
-        result["result"] = (
-            f"Команда {command} {' '.join(arguments)} принята Wazuh Manager "
-            f"для агента {agent_id} ({asset.name}) — эффект на ВМ можно "
-            "проверить по сценарию (docs/E2E_SCENARIOS.md)"
-        )
+        if action == "monitor":
+            result["result"] = (
+                f"Мониторинг инцидента {incident.id} запущен на ВМ актива "
+                f"({asset.name}): файл /var/ossec/siem-monitor/"
+                f"monitor-{incident.id}.log — снимки соединений 10 минут; "
+                "проверка по SSH из сценария"
+            )
+        elif action == "collect_evidence":
+            snapshot = _collect_incident_snapshot(db, incident)
+            result["snapshot"] = snapshot
+            result["result"] = (
+                f"Бандл доказательств инцидента {incident.id} собран на ВМ "
+                f"актива ({asset.name}): /var/ossec/evidence/"
+                f"evidence-incident-{incident.id}-*.txt (процессы, соединения, "
+                "входы, учётные записи, firewall); внутренний снимок событий — "
+                "в реакции (вкладка «Реакции (ВМ)»)"
+            )
+        else:
+            result["result"] = (
+                f"Команда {command} {' '.join(arguments)} принята Wazuh Manager "
+                f"для агента {agent_id} ({asset.name}) — эффект на ВМ можно "
+                "проверить по сценарию (docs/E2E_SCENARIOS.md)"
+            )
 
     _save_response_action(db, incident, action, result, context, requested_by, playbook)
     audit(
@@ -334,8 +339,10 @@ def undo_real_action(
     на все записи — legacy-cleanup, раньше каждая запись платила и тем и
     другим). Без них вызов самодостаточен: своя сессия + поиск агента.
 
-    Для monitor/collect_evidence отменять нечего (executed=True — отметка
-    просто снимается со сводки «Реакции (ВМ)»).
+    monitor/collect_evidence тоже откатываются AR-командой (stop/seal,
+    правка заказчика 2026-11-29): мониторинг останавливается (файл
+    сохраняется), на бандл доказательств ставится печать (файл —
+    доказательство, не удаляется).
     """
     mapping = WAZUH_AR_COMMANDS.get(action)
     if mapping is None:

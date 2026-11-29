@@ -308,30 +308,39 @@ def test_execute_real_isolate_host(db, mock_api):
 
 
 # ---------------------------------------------------------------------------
-# Passive-действия
+# monitor / collect_evidence — физические AR-действия (правка заказчика
+# 2026-11-29): файл мониторинга и бандл доказательств на ВМ актива
 # ---------------------------------------------------------------------------
-def test_execute_real_monitor_passive(db, mock_api):
-    incident, _ = make_incident(db, with_asset=False)
+def test_execute_real_monitor_file(db, mock_api):
+    incident, asset = make_incident(db)
     add_playbook(db, "monitor")
 
     execution = execute_real_action(db, incident, "monitor")
 
     assert execution["executed"] is True
     assert execution["mode"] == "real"
-    assert ar_calls(mock_api) == []
-    # пассивная отметка тоже сохраняется — видна во вкладке «Реакции (ВМ)»
+    # цель — номер инцидента: файл мониторинга именуется по нему
+    assert execution["target"] == str(incident.id)
+    assert ar_calls(mock_api)[0]["command"] == "!monitor-incident.sh"
+    assert ar_calls(mock_api)[0]["arguments"] == ["start", str(incident.id)]
+    assert "/var/ossec/siem-monitor/" in execution["result"]
     assert db.scalars(select(ResponseAction)).first() is not None
 
 
-def test_execute_real_collect_evidence_snapshot(db, mock_api):
+def test_execute_real_collect_evidence_bundle(db, mock_api):
     incident, asset = make_incident(db)
+    add_playbook(db, "collect_evidence")
 
     execution = execute_real_action(db, incident, "collect_evidence")
 
     assert execution["executed"] is True
+    assert execution["target"] == str(incident.id)
+    assert ar_calls(mock_api)[0]["command"] == "!collect-evidence.sh"
+    assert ar_calls(mock_api)[0]["arguments"] == ["collect", str(incident.id)]
+    # внутренний снимок остаётся дополнением к бандлу на ВМ
     assert execution["snapshot"]["incident_id"] == incident.id
     assert len(execution["snapshot"]["events"]) == 1
-    assert ar_calls(mock_api) == []
+    assert "/var/ossec/evidence/" in execution["result"]
 
 
 # ---------------------------------------------------------------------------
@@ -357,10 +366,30 @@ def test_undo_real_disable_account(db, mock_api):
     assert ar_calls(mock_api)[0]["arguments"] == ["unlock", "svc_helper"]
 
 
+def test_undo_real_monitor_stop(db, mock_api):
+    incident, asset = make_incident(db)
+    outcome = undo_real_action(db, incident, "monitor", str(incident.id))
+
+    assert outcome["executed"] is True
+    assert ar_calls(mock_api)[0]["command"] == "!monitor-incident.sh"
+    assert ar_calls(mock_api)[0]["arguments"] == ["stop", str(incident.id)]
+
+
+def test_undo_real_collect_evidence_seal(db, mock_api):
+    incident, asset = make_incident(db)
+    outcome = undo_real_action(db, incident, "collect_evidence", str(incident.id))
+
+    assert outcome["executed"] is True
+    assert ar_calls(mock_api)[0]["command"] == "!collect-evidence.sh"
+    assert ar_calls(mock_api)[0]["arguments"] == ["seal", str(incident.id)]
+
+
 def test_undo_passive_action_no_call(db, mock_api):
+    """valid_action — единственное по-настоящему пассивное действие:
+    технического исполнения нет, отменять нечего."""
     incident, _ = make_incident(db)
 
-    outcome = undo_real_action(db, incident, "monitor", None)
+    outcome = undo_real_action(db, incident, "valid_action", None)
 
     assert outcome["executed"] is True
     assert ar_calls(mock_api) == []

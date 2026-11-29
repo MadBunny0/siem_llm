@@ -114,9 +114,22 @@ scp wazuh/ar/*.sh <user>@192.168.56.102:/tmp/
 
 ```bash
 sudo install -m 750 /tmp/block-ip.sh /tmp/lock-account.sh /tmp/isolate-host.sh \
+  /tmp/monitor-incident.sh /tmp/collect-evidence.sh \
   /var/ossec/active-response/bin/
-ls -l /var/ossec/active-response/bin/   # block-ip.sh lock-account.sh isolate-host.sh
+ls -l /var/ossec/active-response/bin/   # block-ip.sh lock-account.sh isolate-host.sh monitor-incident.sh collect-evidence.sh
 ```
+
+(`install -m 750` задаёт исполнимость — bind-mount/vmshare на менеджере мог
+потерять exec-бит, здесь это не важно: исполняются копии на ВМ.)
+
+Физические эффекты реакций на ВМ (проверка по SSH):
+- `block_ip` / `isolate_host` / `disable_account` — iptables / passwd (см. сценарии);
+- `monitor` — файл мониторинга `/var/ossec/siem-monitor/monitor-<id>.log`
+  (10 минут снимков соединений, фоновый сборщик сам завершается);
+- `collect_evidence` — бандл доказательств `/var/ossec/evidence/
+  evidence-incident-<id>-*.txt` (процессы, соединения, входы, учётки, firewall);
+  «Сбросить реакции» останавливает мониторинг и печатает бандл, файлы
+  сохраняются как артефакты.
 
 (`install -m 750` задаёт исполнимость — bind-mount/vmshare на менеджере мог
 потерять exec-бит, здесь это не важно: исполняются копии на ВМ.)
