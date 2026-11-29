@@ -80,6 +80,10 @@ def _ensure_schema_updates() -> None:
         # прототипа допустимо (ограничение в комментарии §3.4)
         "UPDATE validation_policy SET allowed_actions = (allowed_actions::jsonb || '[\"valid_action\"]'::jsonb)::json "
         "WHERE NOT (allowed_actions::jsonb @> '[\"valid_action\"]'::jsonb)",
+        # terminate_vpn (правка «ломать VPN-сессию», 2026-11-29): disruptive-действие
+        # уровня high/critical — добавляется в существующие строки политики
+        "UPDATE validation_policy SET allowed_actions = (allowed_actions::jsonb || '[\"terminate_vpn\"]'::jsonb)::json "
+        "WHERE severity IN ('high','critical') AND NOT (allowed_actions::jsonb @> '[\"terminate_vpn\"]'::jsonb)",
     ]
     with engine.begin() as conn:
         for stmt in statements:
@@ -434,6 +438,22 @@ def _seed_default_playbooks() -> None:
             "success_criteria": [
                 "Учётная запись заблокирована в подсистеме управления пользователями",
                 "Попытки входа под учётной записью отклоняются",
+            ],
+            "priority": 2,
+            "is_active": True,
+        },
+        {
+            # правка заказчика (2026-11-29): «отключение учётки — ломать VPN-сессию»
+            "name": "terminate_vpn",
+            "description": "Разрыв VPN-сессии нарушителя (OpenVPN management: kill по учётной записи)",
+            "trigger_conditions": {"attack_type": ["credential_attack", "brute_force"]},
+            "allowed_actions": ["terminate_vpn"],
+            "steps": [
+                {"action": "terminate_vpn", "target": "{{user}}", "tool": "openvpn-management"}
+            ],
+            "success_criteria": [
+                "VPN-сессия нарушителя разорвана (management kill)",
+                "Трафик нарушителя через туннель прекращается",
             ],
             "priority": 2,
             "is_active": True,

@@ -434,3 +434,28 @@ def test_undo_incident_keeps_record_when_manager_down(db, mock_api):
     mock_api.net_error = False
     results = undo_incident_real_actions(db, incident, requested_by="soc_lead")
     assert results[0]["executed"] is True
+
+
+def test_execute_real_terminate_vpn(db, mock_api):
+    """terminate_vpn (правка «ломать VPN-сессию»): AR kill по учётной записи
+    (VPN common name) через management-интерфейс OpenVPN."""
+    incident, asset = make_incident(db, user="remote-socop")
+    add_playbook(db, "terminate_vpn")
+
+    execution = execute_real_action(db, incident, "terminate_vpn")
+
+    assert execution["executed"] is True
+    assert execution["target"] == "remote-socop"
+    assert ar_calls(mock_api)[0]["command"] == "!kill-vpn.sh"
+    assert ar_calls(mock_api)[0]["arguments"] == ["kill", "remote-socop"]
+
+
+def test_undo_real_terminate_vpn_idempotent(db, mock_api):
+    """Откат terminate_vpn — повторный kill (идемпотентно): если клиент
+    переподключился, «Сбросить реакции» рвёт сессию ещё раз."""
+    incident, asset = make_incident(db, user="remote-socop")
+    outcome = undo_real_action(db, incident, "terminate_vpn", "remote-socop")
+
+    assert outcome["executed"] is True
+    assert ar_calls(mock_api)[0]["command"] == "!kill-vpn.sh"
+    assert ar_calls(mock_api)[0]["arguments"] == ["kill", "remote-socop"]

@@ -63,6 +63,10 @@ WAZUH_AR_COMMANDS = {
     # playbook — файл мониторинга и бандл доказательств на ВМ актива
     "monitor": ("!monitor-incident.sh", "start", "stop"),
     "collect_evidence": ("!collect-evidence.sh", "collect", "seal"),
+    # разрыв VPN-сессии нарушителя через management-интерфейс OpenVPN
+    # (вариант отключения доступа: kill <CN>). Откат = повторный kill
+    # (идемпотентно: если клиент переподключился — сессия рвётся снова)
+    "terminate_vpn": ("!kill-vpn.sh", "kill", "kill"),
 }
 
 
@@ -87,8 +91,8 @@ def _incident_context(incident: Incident) -> dict:
 def _action_target(action: str, context: dict) -> str | None:
     """Цель действия из событий инцидента: block_ip ← src_ip,
     disable_account ← user, isolate_host ← имя актива,
-    monitor/collect_evidence ← номер инцидента (именованные файлы на ВМ).
-    None — данных нет."""
+    monitor/collect_evidence ← номер инцидента (именованные файлы на ВМ),
+    terminate_vpn ← учётная запись (VPN common name). None — данных нет."""
     if action == "block_ip":
         return context.get("src_ip")
     if action == "disable_account":
@@ -98,6 +102,8 @@ def _action_target(action: str, context: dict) -> str | None:
     if action in ("monitor", "collect_evidence"):
         incident_id = context.get("incident_id")
         return str(incident_id) if incident_id is not None else None
+    if action == "terminate_vpn":
+        return context.get("user")
     return None
 
 

@@ -219,9 +219,41 @@ active-response, отключает cluster (standalone) и перезапуск
 | 5433 | PostgreSQL (наружу) |
 | 11434 | Ollama |
 | 8080 | Adminer (веб-UI PostgreSQL) |
+| 1194/udp | **OpenVPN-сервер на ВМ-1** (разрыв сессии реакцией terminate_vpn) |
 | 1514 | wazuh-manager — приём событий агентов |
 | 1515 | wazuh-manager — регистрация агентов (enrollment) |
 | 55000 | wazuh-manager — Wazuh API (реакции + диагностика) |
+
+## 8а. VPN-сервер на ВМ-1 (реакция terminate_vpn, правка «ломать VPN-сессию»)
+
+Легенда: нарушитель подключён к корпоративной сети по VPN под скомпрометированной
+учёткой. Реакция **terminate_vpn** рвёт его сессию через management-интерфейс
+OpenVPN (kill по common name = учётная запись из событий инцидента).
+
+Установка (one-shot на ВМ-1, пароль оператора; `wazuh/ar/kill-vpn.sh` — на ВМ
+как остальные AR-скрипты):
+
+```bash
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y openvpn easy-rsa netcat-openbsd
+# PKI + конфиг + запуск: скрипт-установщик из history сессии 2026-11-29
+# (vpn-setup.sh): make-cadir → build-ca/server-full/client-full (remote-socop,
+# nopass) → gen-crl → gen-dh → /etc/openvpn/server/siem-vpn.conf
+# (management 127.0.0.1:7505, push route 10.174.0.0/24, disable-dco) →
+# systemctl enable --now openvpn-server@siem-vpn
+```
+
+Ключевые файлы на ВМ-1: `/etc/openvpn/server/siem-vpn.conf`, PKI в
+`/etc/openvpn/easy-rsa/pki/`, client-конфиг хоста —
+`C:\Users\bruta\siem-stand-iso\vpn\siem-vpn-remote-socop.ovpn` (генератор
+`vpn-client-gen.sh`: inline ca/cert/key/tls-auth + **`route 10.174.0.101
+255.255.255.255 net_gateway`** — без него pushed-маршрут 10.174.0.0/24
+замыкает путь к серверу в туннель и данные теряются). Гость Windows-клиента —
+OpenVPN GUI; проверка туннеля: `ping 10.8.0.1` (внутренний адрес сервера).
+
+Диагностика: `echo status | nc -w 2 127.0.0.1 7505` (CLIENT_LIST — подключённые),
+`tail /var/log/openvpn/server.log`, эффект разрыва — CLIENT_LIST пустеет сразу
+после kill (клиент переподключается сам через ping-restart: сертификат не
+отозван — полный отзыв = revoke + gen-crl, вне рамок прототипа).
 
 ## 9. Диагностика «алерт не дошёл» / «реакция не выполнилась»
 

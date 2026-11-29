@@ -104,3 +104,40 @@ def test_valid_action_no_confirmation_on_critical_asset():
     )
     assert result["approved"] is True
     assert result.get("requires_confirmation") is not True
+
+
+def test_terminate_vpn_policy_and_confirmation():
+    """terminate_vpn (правка «ломать VPN-сессию»): disruptive-действие —
+    разрешено на high/critical, ожидает подтверждения на критическом активе,
+    заменено на monitor на low."""
+    # критический актив без подтверждения: отложено (approved=False + флаг)
+    pending = validate_recommendation(
+        "critical",
+        {"recommended_action": "terminate_vpn"},
+        asset_criticality="critical",
+        playbook_found=True,
+    )
+    assert pending["approved"] is False
+    assert pending["requires_confirmation"] is True
+
+    # после подтверждения администратора — одобрено
+    ok = validate_recommendation(
+        "critical",
+        {"recommended_action": "terminate_vpn"},
+        asset_criticality="critical",
+        playbook_found=True,
+        admin_confirmed=True,
+    )
+    assert ok["approved"] is True
+    assert ok["action"] == "terminate_vpn"
+
+    high = validate_recommendation(
+        "high", {"recommended_action": "terminate_vpn"}, playbook_found=True
+    )
+    assert high["approved"] is True
+
+    low = validate_recommendation(
+        "low", {"recommended_action": "terminate_vpn"}, playbook_found=True
+    )
+    assert low["approved"] is False
+    assert low["action"] == "monitor"

@@ -17,7 +17,9 @@ from sqlalchemy.orm import Session
 from app.models import ValidationPolicy
 
 # Действия, требующие подтверждения администратора для критически важных активов
-CONFIRMATION_REQUIRED_ACTIONS = {"block_ip", "disable_account", "isolate_host"}
+# terminate_vpn (правка «ломать VPN-сессию») — разрывает доступ нарушителя,
+# disruptive как block_ip → тоже под подтверждением
+CONFIRMATION_REQUIRED_ACTIONS = {"block_ip", "disable_account", "isolate_host", "terminate_vpn"}
 
 # Действия, допустимые без зарегистрированного playbook (не меняют инфраструктуру)
 # valid_action (правка заказчика №3) — «разрешённая активность»: LLM рекомендует
@@ -29,10 +31,13 @@ PASSIVE_ACTIONS = {"monitor", "collect_evidence", "valid_action"}
 ALLOWED_ACTIONS = {
     "low": {"monitor", "collect_evidence", "valid_action"},
     "medium": {"monitor", "collect_evidence", "valid_action"},
-    "high": {"monitor", "collect_evidence", "isolate_host", "block_ip", "valid_action"},
+    "high": {
+        "monitor", "collect_evidence", "isolate_host",
+        "block_ip", "terminate_vpn", "valid_action"
+    },
     "critical": {
         "monitor", "collect_evidence", "isolate_host",
-        "block_ip", "disable_account", "valid_action"
+        "block_ip", "disable_account", "terminate_vpn", "valid_action"
     },
 }
 
