@@ -774,7 +774,7 @@ export default function App({ user, onLogout }) {
                             <button
                               className="exec-btn exec-run"
                               disabled
-                              title="Действие уже запускали вручную; повторный запуск — после «Сбросить отметки»"
+                              title="Действие уже запускали вручную; повторный запуск — после «Сбросить»"
                             >
                               ✓ Выполнено
                             </button>
@@ -835,7 +835,7 @@ export default function App({ user, onLogout }) {
                           onClick={resetActionMarks}
                           title="Сбросить серверные отметки «Выполнено» у кнопок playbook этого инцидента"
                         >
-                          Сбросить отметки
+                          Сбросить
                         </button>
                       )}
                     </div>

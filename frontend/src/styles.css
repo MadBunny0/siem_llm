@@ -2166,7 +2166,7 @@ button:focus-visible {
   color: #66738a;
 }
 
-/* Шапка бокса: подпись слева, кнопка «Сбросить отметки» справа */
+/* Шапка бокса: подпись слева, кнопка «Сбросить» справа */
 .box-label-row {
   display: flex;
   align-items: baseline;
