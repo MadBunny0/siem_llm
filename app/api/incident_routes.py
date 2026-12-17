@@ -7,8 +7,8 @@
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
-from sqlalchemy import select
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query
+from sqlalchemy import String, case, cast, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.common import (
@@ -19,9 +19,9 @@ from app.api.common import (
     get_incident_or_404,
 )
 from app.db import get_db
-from app.models import AnalysisJob, Incident, ResponsePlan, User
+from app.models import AnalysisJob, Asset, Incident, ResponsePlan, User
 from app.schemas import (
-    AnalysisJobOut, ExecuteActionIn, IncidentDetailOut, IncidentOut, IncidentStatusIn,
+    AnalysisJobOut, ExecuteActionIn, IncidentDetailOut, IncidentOut, IncidentPageOut, IncidentStatusIn,
     PrepareActionIn, ResponsePlanOut,
 )
 from app.services.audit import audit
@@ -62,39 +62,107 @@ def _parse_multiselect(raw: str | None, allowed: tuple[str, ...], name: str) -> 
     return list(dict.fromkeys(values))  # без дубликатов, с сохранением порядка
 
 
+def _incident_feed_predicates(
+    status: str | None, severity: str | None, search: str | None = None,
+) -> list:
+    statuses = _parse_multiselect(status, ALLOWED_INCIDENT_STATUSES, "status")
+    severities = _parse_multiselect(severity, ALLOWED_INCIDENT_SEVERITIES, "severity")
+    predicates = []
+    if statuses:
+        predicates.append(Incident.status.in_(statuses))
+    if severities:
+        predicates.append(Incident.severity.in_(severities))
+    term = (search or "").strip()
+    if term:
+        def contains(column):
+            # SQLite LOWER handles ASCII only. Normalize the Cyrillic
+            # characters present in the search term on either supported DB.
+            folded = func.lower(column)
+            for letter in sorted(set(term.lower())):
+                if ("а" <= letter <= "я") or letter == "ё":
+                    folded = func.replace(folded, letter.upper(), letter)
+            return folded.contains(term.lower(), autoescape=True)
+
+        # Параметр передаётся связанной SQLAlchemy переменной. % и _
+        # считаются буквальными символами, не шаблонами поиска.
+        search_fields = [
+            contains(Incident.title),
+            contains(Incident.description),
+            contains(Incident.attack_type),
+            Incident.asset.has(contains(Asset.name)),
+            Incident.analyst.has(contains(User.username)),
+        ]
+        number = term.removeprefix("#")
+        if number.isascii() and number.isdecimal():
+            search_fields.append(cast(Incident.id, String).contains(number, autoescape=True))
+        predicates.append(or_(*search_fields))
+    return predicates
+
+
+def _incident_feed_items(
+    db: Session, predicates: list, limit: int, offset: int, *, priority: bool = False,
+) -> list[IncidentOut]:
+    order = [Incident.created_at.desc(), Incident.id.desc()]
+    if priority:
+        rank = case({"critical": 4, "high": 3, "medium": 2, "low": 1},
+                    value=Incident.severity, else_=0)
+        order.insert(0, rank.desc())
+    query = (
+        select(Incident)
+        .where(*predicates)
+        .options(selectinload(Incident.asset), selectinload(Incident.analyst))
+        .order_by(*order)
+        .limit(limit)
+        .offset(offset)
+    )
+    return [IncidentOut.model_validate(incident) for incident in db.scalars(query)]
+
+
 @router.get("/incidents", response_model=list[IncidentOut])
 def incidents(
     status: str | None = None,
     severity: str | None = None,
-    limit: int | None = None,
-    offset: int = 0,
+    limit: int = Query(100, ge=1, le=100),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Список инцидентов (created_at ↓) с мультифильтрами (stage-15):
-    ?status=new,in_progress&severity=high,critical — значения через запятую;
-    пустой/отсутствующий параметр = без фильтра (прежнее поведение).
+    """Совместимый ответ-массив, не более 100 записей.
 
-    ?limit/?offset (legacy-cleanup) — необязательное окно выдачи: без них
-    ответ прежний (весь список). selectinload актива/аналитика убирает
-    N+1 валидации IncidentOut (иначе 2 ленивых запроса на строку).
+    Продолжение доступно через offset. Новые клиенты для счётчиков и
+    поиска используют /incidents/page.
     """
-    statuses = _parse_multiselect(status, ALLOWED_INCIDENT_STATUSES, "status")
-    severities = _parse_multiselect(severity, ALLOWED_INCIDENT_SEVERITIES, "severity")
-    query = (
-        select(Incident)
-        .options(selectinload(Incident.asset), selectinload(Incident.analyst))
-        .order_by(Incident.created_at.desc())
-    )
-    if statuses:
-        query = query.where(Incident.status.in_(statuses))
-    if severities:
-        query = query.where(Incident.severity.in_(severities))
-    if limit is not None:
-        query = query.limit(max(0, limit)).offset(max(0, offset))
-    items = list(db.scalars(query).all())
-    # from_attributes в схемах — валидация напрямую из ORM-объектов
-    return [IncidentOut.model_validate(incident) for incident in items]
+    return _incident_feed_items(db, _incident_feed_predicates(status, severity), limit, offset)
+
+
+@router.get("/incidents/page", response_model=IncidentPageOut)
+def incidents_page(
+    status: str | None = None,
+    severity: str | None = None,
+    search: str | None = Query(None, max_length=200),
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Ограниченная страница, число совпадений и глобальные счётчики."""
+    predicates = _incident_feed_predicates(status, severity, search)
+    total = db.scalar(select(func.count()).select_from(Incident).where(*predicates))
+    summary = db.execute(
+        select(
+            func.count().label("total"),
+            func.count().filter(Incident.severity == "critical").label("critical"),
+            func.count().filter(Incident.severity == "high").label("high"),
+            func.count().filter(Incident.status != "closed").label("active"),
+        ).select_from(Incident)
+    ).mappings().one()
+    return {
+        "items": _incident_feed_items(db, predicates, limit, offset, priority=True),
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "summary": dict(summary),
+    }
 
 
 @router.get("/incidents/{incident_id}", response_model=IncidentDetailOut)
@@ -206,11 +274,12 @@ async def analyze(
               db=db, incident_id=incident_id, user_id=user.id)
     else:
         job = previous
+    info = job_info(job)
     job_id, state = job.id, job.state
     db.commit()
     if state == "queued":
         background_tasks.add_task(process_job, job_id)
-    return {"incident_id": incident_id, "job_id": job_id,
+    return {"incident_id": incident_id, "job_id": job_id, "job": info,
             "analysis": {"scheduled": state in {"queued", "running"}, "job_id": job_id, "state": state}}
 
 

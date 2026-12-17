@@ -130,6 +130,23 @@ class IncidentOut(BaseModel):
     created_at: datetime
 
 
+class IncidentFeedSummary(BaseModel):
+    """Глобальные счётчики инцидентов, независимо от фильтров ленты."""
+
+    total: int
+    critical: int
+    high: int
+    active: int
+
+
+class IncidentPageOut(BaseModel):
+    items: list[IncidentOut]
+    total: int
+    limit: int
+    offset: int
+    summary: IncidentFeedSummary
+
+
 class EventOut(BaseModel):
     """Нормализованное событие (для детальной карточки инцидента)."""
 

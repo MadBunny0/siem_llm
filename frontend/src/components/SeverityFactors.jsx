@@ -119,10 +119,13 @@ export default function SeverityFactors({ factors }) {
       <label>Оценка критичности</label>
       <div className="severity-factors-body">
         <div className="sf-head">
-          <Severity value={factors.severity} />
+          <Severity value={factors.severity || factors.auto_decision?.to} />
           <span className="sf-basis" title="Основание оценки: матрица MITRE по тактике правила либо числовая модель риска, если тактика у правила не задана">{basisLabel}</span>
         </div>
-        {factors.mitre && <MatrixPart mitre={factors.mitre} severity={factors.severity} />}
+        {factors.auto_decision?.state === 'escalated' && factors.auto_decision.detail && (
+          <div className="sf-line" data-testid="sf-auto-escalation">{factors.auto_decision.detail}</div>
+        )}
+        {factors.mitre && <MatrixPart mitre={factors.mitre} severity={factors.computed_severity || factors.severity} />}
         {factors.risk && <RiskPart risk={factors.risk} />}
       </div>
     </section>

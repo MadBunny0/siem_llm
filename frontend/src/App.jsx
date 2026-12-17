@@ -6,7 +6,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 
-import { actionRuDescription, actionShortLabel, analysisFromHistory, analysisResults, applyIncidentFilters,
+import { actionRuDescription, actionShortLabel, analysisFromHistory, analysisResults,
          canRunAction, confPct, formatDate, formatPlaybookSteps,
          initiatedByBadge, pendingReasonText,
          PLAYBOOK_ACTIONS, recommendedActionCodes,
@@ -36,18 +36,28 @@ function sameJson(a, b) {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+const PAGE_SIZE = 50;
+const JOB_POLL_MS = 2500;
+const isActiveJob = job => ['queued', 'running'].includes(job?.state);
+
 /* ==================== Приложение ==================== */
 
 export default function App({ user, onLogout }) {
   const isAdmin = user?.role === 'admin';
-  const [incidents, setIncidents] = useState([]);
+  const [loadedPage, setLoadedPage] = useState(null);
+  const [pageOffset, setPageOffset] = useState(0);
+  const pageRequestRef = useRef(0);
   const [health, setHealth] = useState(null);
   const [selected, setSelected] = useState(null);
   const [analysis, setAnalysis] = useState(null);
   const [loading, setLoading] = useState(true);
   // [5] Отдельные busy-флаги: спиннер показывается только на «своей» кнопке,
   // остальные на время любого запроса просто блокируются (anyBusy).
-  const [analyzing, setAnalyzing] = useState(false);
+  const [startingJobFor, setStartingJobFor] = useState(null);
+  const [jobUpdates, setJobUpdates] = useState({});
+  const [jobPollError, setJobPollError] = useState(null);
+  const analysisRequests = useRef(new Set());
+  const analysisKeys = useRef(new Map());
   const [refreshing, setRefreshing] = useState(false);
   const [executeBusy, setExecuteBusy] = useState(null);
   const [error, setError] = useState('');
@@ -84,14 +94,34 @@ export default function App({ user, onLogout }) {
   const activeTabRef = useRef(activeTab);
   const disposedRef = useRef(false);
   useEffect(() => { activeTabRef.current = activeTab; }, [activeTab]);
-  useEffect(() => () => { disposedRef.current = true; }, []);
+  useEffect(() => {
+    disposedRef.current = false;
+    return () => { disposedRef.current = true; };
+  }, []);
   // [legacy-cleanup] Таймеры тостов: новый тост сбрасывает таймер предыдущего
   // (иначе короткая серия тостов гасилась первым setTimeout'ом).
   const toastTimerRef = useRef(null);
   const errorToastTimerRef = useRef(null);
 
-  // Хотя бы один запрос в полёте — блокируем связанные кнопки, чтобы не плодить дубли.
+  const loadedJob = incidentDetail?.id === selected?.id ? incidentDetail?.analysis_job : null;
+  const analysisJob = jobUpdates[selected?.id] || loadedJob;
+  const analyzing = (selected?.id != null && startingJobFor === selected.id) || isActiveJob(analysisJob);
   const anyBusy = analyzing;
+
+  const pageQuery = new URLSearchParams({ limit: PAGE_SIZE, offset: pageOffset });
+  if (statusFilter.length) pageQuery.set('status', statusFilter.join(','));
+  if (severityFilter.length) pageQuery.set('severity', severityFilter.join(','));
+  if (search.trim()) pageQuery.set('search', search.trim());
+  const pagePath = '/incidents/page?' + pageQuery;
+  const currentPagePathRef = useRef(pagePath);
+  currentPagePathRef.current = pagePath;
+  const currentPage = loadedPage?.path === pagePath ? loadedPage.data : null;
+  const incidents = currentPage?.items || [];
+  const pageTotal = currentPage?.total ?? 0;
+  const pageFirst = incidents.length ? pageOffset + 1 : 0;
+  const pageLast = pageOffset + incidents.length;
+  const pageLoading = loading || (!currentPage && !error);
+  const stats = loadedPage?.data?.summary;
 
   function showToast(message) {
     setToast(message);
@@ -108,25 +138,36 @@ export default function App({ user, onLogout }) {
   // [15] Клик по чипу мультиселект-фильтра: toggle значения; можно выбрано
   // несколько в каждой группе, пустой набор = показывать все значения группы.
   function toggleFilterValue(setter, value) {
+    setPageOffset(0);
     setter(prev => (prev.includes(value) ? prev.filter(v => v !== value) : [...prev, value]));
   }
 
-  async function loadIncidentDetail(id) {
+  async function loadIncidentDetail(id, completedJob = null) {
     // [5г] спиннер загрузки detail в карточке инцидента
     const reqId = ++detailReqRef.current;
     setDetailLoading(true);
     try {
       const detail = await request(`/incidents/${id}`);
-      if (reqId !== detailReqRef.current) return; // ответ устарел — инцидент уже сменён
+      if (reqId !== detailReqRef.current || selectedIdRef.current !== id || disposedRef.current) return;
       setIncidentDetail(detail);
+      setSelected(prev => prev?.id === id && detail.status && prev.status !== detail.status
+        ? { ...prev, status: detail.status }
+        : prev);
       // [2] Восстановление последней рекомендации: если свежего анализа нет,
       // панель результата собирается из последнего анализа истории.
-      const last = detail?.analyses?.find(item => item.id === detail.analysis_version) ||
+      const latest = detail?.analyses?.find(item => item.id === detail.analysis_version) ||
         latestAnalysis(detail?.analyses);
+      const last = completedJob
+        ? detail?.analyses?.find(item => item.id === completedJob.analysis_id)
+        : latest;
       const next = last ? { ...analysisFromHistory(last), version: last.id } : null;
-      setAnalysis(prev => prev?.version === next?.version && prev?.fromHistory === false
+      setAnalysis(prev => last && (completedJob ||
+        (prev?.version === next?.version && prev?.fromHistory === false))
         ? { ...next, fromHistory: false }
         : next);
+      if (completedJob && !last) {
+        showErrorToast('Задание завершено, но его результат пока недоступен. Обновите карточку.');
+      }
     } catch (e) {
       if (reqId === detailReqRef.current) setError(e.message);
     } finally {
@@ -145,43 +186,56 @@ export default function App({ user, onLogout }) {
   }, [selected?.id]);
 
   async function load() {
+    const reqId = ++pageRequestRef.current;
+    const isCurrent = () => reqId === pageRequestRef.current &&
+      currentPagePathRef.current === pagePath && !disposedRef.current;
     try {
-      setError('');
-      const [items, state] = await Promise.all([request('/incidents'), request('/health')]);
-      // no-op setState (legacy-cleanup): данные не изменились → состояние не
-      // трогаем, лента и статистика не перерисовываются на каждом тике поллинга
-      setIncidents(prev => (sameJson(prev, items) ? prev : items));
-      setHealth(prev => (sameJson(prev, state) ? prev : state));
-      if (selected) {
-        const fresh = items.find(x => x.id === selected.id);
-        // [legacy-cleanup] sync выбранного инцидента с поллингом — через
-        // loadRef.current() (см. комментарий у refs) он наконец работает
-        if (fresh) setSelected(prev => (prev && prev.id === fresh.id && sameJson(prev, fresh) ? prev : fresh));
+      const [pageResult, healthResult] = await Promise.allSettled([
+        request(pagePath), request('/health'),
+      ]);
+      if (!isCurrent()) return;
+      if (healthResult.status === 'fulfilled') {
+        setHealth(prev => sameJson(prev, healthResult.value) ? prev : healthResult.value);
       }
-    } catch (e) { setError(e.message); }
-    finally { setLoading(false); }
+      if (pageResult.status === 'rejected') throw pageResult.reason;
+      const data = pageResult.value;
+      if (pageOffset > 0 && pageOffset >= data.total) {
+        const lastOffset = Math.floor(Math.max(0, data.total - 1) / PAGE_SIZE) * PAGE_SIZE;
+        setPageOffset(lastOffset);
+        return;
+      }
+      setError('');
+      setLoadedPage(prev => prev?.path === pagePath && sameJson(prev.data, data)
+        ? prev : { path: pagePath, data });
+      // Навигация по страницам/фильтрам не меняет выбранный инцидент.
+      setSelected(prev => {
+        const fresh = prev && data.items.find(item => item.id === prev.id);
+        return fresh && !sameJson(prev, fresh) ? fresh : prev;
+      });
+    } catch (e) {
+      if (isCurrent()) setError(e.message);
+    } finally {
+      if (isCurrent()) setLoading(false);
+    }
   }
 
-  // актуальное замыкание load для interval (переустанавливается после каждого рендера)
   useEffect(() => { loadRef.current = load; });
 
   useEffect(() => {
-    load();
-    const timer = setInterval(() => {
-      // [legacy-cleanup] скрытая вкладка браузера или чужая вкладка приложения —
-      // поллинг ленты не нужен; при возврате сработает visibilitychange ниже
-      if (document.visibilityState !== 'visible' || activeTabRef.current !== 'incidents') return;
-      loadRef.current();
-    }, 10000);
+    setLoading(true);
+    loadRef.current();
+  }, [pagePath]);
+
+  useEffect(() => {
     const onVisible = () => {
       if (document.visibilityState === 'visible' && activeTabRef.current === 'incidents') loadRef.current();
     };
+    const timer = setInterval(onVisible, 10000);
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisible);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // [5в] Ручное обновление — спиннер на кнопке «Обновить».
@@ -198,23 +252,7 @@ export default function App({ user, onLogout }) {
     }
   }
 
-  // [15] Фильтрация ленты вынесена в чистую функцию applyIncidentFilters (тестируется в vitest).
-  const filtered = useMemo(() => applyIncidentFilters(incidents, {
-    statuses: statusFilter,
-    severities: severityFilter,
-    search,
-  }), [incidents, statusFilter, severityFilter, search]);
-
-  // [16] Фильтры активны (выбран чип хотя бы в одной группе или непустой поиск) —
-  // рядом с группами показываем счётчик «из N» и кнопку сброса.
   const filtersActive = statusFilter.length > 0 || severityFilter.length > 0 || search.trim() !== '';
-
-  const stats = useMemo(() => ({
-    total: incidents.length,
-    critical: incidents.filter(i => i.severity === 'critical').length,
-    high: incidents.filter(i => i.severity === 'high').length,
-    active: incidents.filter(i => i.status !== 'closed').length,
-  }), [incidents]);
 
   const lastDetailAnalysis = useMemo(() => latestAnalysis(incidentDetail?.analyses), [incidentDetail]);
 
@@ -270,54 +308,83 @@ export default function App({ user, onLogout }) {
   // перезагрузку, виден другим операторам; повторный запуск — ссылкой рядом.
   const analysisDone = hasFreshAnalysis || (incidentDetail?.analyses || []).length > 0;
 
-  // [18] Фоновый анализ (фидбек: синхронный POST /analyze падал 504 на долгом
-  // инференсе Ollama): POST мгновенно возвращает { analysis: { scheduled: true } },
-  // сам инференс выполняется на бэкенде, а результат добираем опросом истории
-  // анализов инцидента.
+  // Работаем только с возвращённым ID задания, а не с датой любого нового анализа.
   async function runAnalysis() {
-    if (!selected) return;
-    // [5а] Предыдущий результат не сбрасываем: на время запроса он остаётся виден
-    // затемнённым (.busy-dim), чтобы панель результата не «моргала».
-    setAnalyzing(true); setError(''); setActionPreview(null);
-    const polledId = selected.id;
-    // [18] Отметка времени ДО POST: «свежим» считаем только анализ, созданный
-    // после запуска, — прошлые записи и автоанализы не подхватываются.
-    const startedAt = new Date();
+    if (!selected || analyzing || incidentClosed || foreignOwner) return;
+    const incidentId = selected.id;
+    if (analysisRequests.current.has(incidentId)) return;
+    analysisRequests.current.add(incidentId);
+    setStartingJobFor(incidentId);
+    setJobPollError(null);
+    setError('');
+    setActionPreview(null);
     try {
-      const result = await request(`/incidents/${polledId}/analyze`, { method: 'POST' });
-      if (result?.analysis?.scheduled) {
-        showToast('Анализ запущен — выполняется в фоне');
-        // [18] Поллинг: до 120 итераций с паузой 2500мс (~5 минут). Разовый сбой
-        // GET не рвёт ожидание; при смене инцидента (selectedIdRef) — выход,
-        // analyzing сбрасывается в finally.
-        for (let attempt = 0; attempt < 120; attempt += 1) {
-          await new Promise(resolve => setTimeout(resolve, 2500));
-          // [legacy-cleanup] компонент размонтирован (выход) или инцидент сменён —
-          // поллинг прекращается и не долбит API из-за размонтированного дерева
-          if (disposedRef.current || selectedIdRef.current !== polledId) return;
-          let detail = null;
-          try {
-            detail = await request(`/incidents/${polledId}`);
-          } catch (pollError) {
-            continue; // разовый сбой сети/бэкенда — пробуем на следующей итерации
-          }
-          const found = latestAnalysis(
-            (detail?.analyses || []).filter(a => new Date(a.created_at) > startedAt)
-          );
-          if (found) {
-            // Панель из записи истории, но fromHistory: false — кнопка анализа
-            // показывает «✓ Анализ выполнен», бейдж «вручную» придёт из response_raw.
-            setAnalysis({ ...analysisFromHistory(found), version: found.id, fromHistory: false });
-            await load();
-            await loadIncidentDetail(polledId);
-            return;
-          }
-        }
-        showErrorToast('Анализ не завершился за отведённое время — проверьте историю анализов позже');
+      const key = analysisKeys.current.get(incidentId) ||
+        (globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`);
+      analysisKeys.current.set(incidentId, key);
+      const result = await request(`/incidents/${incidentId}/analyze`, {
+        method: 'POST', headers: { 'Idempotency-Key': key },
+      });
+      const jobId = result?.job_id ?? result?.analysis?.job_id;
+      if (jobId == null) throw new Error('Сервер не вернул номер задания анализа');
+      const job = result.job ?? {
+        id: jobId, incident_id: incidentId, state: result.analysis?.state || 'queued',
+      };
+      if (job.id !== jobId || job.incident_id !== incidentId) {
+        throw new Error('Сервер вернул другое задание анализа');
       }
-    } catch (e) { setError(e.message); }
-    finally { setAnalyzing(false); }
+      analysisKeys.current.delete(incidentId);
+      if (!disposedRef.current) setJobUpdates(prev => ({ ...prev, [incidentId]: job }));
+      if (job.state === 'completed' && selectedIdRef.current === incidentId && !disposedRef.current) {
+        await loadIncidentDetail(incidentId, job);
+      }
+    } catch (e) {
+      if (selectedIdRef.current === incidentId && !disposedRef.current) showErrorToast(e.message);
+    } finally {
+      analysisRequests.current.delete(incidentId);
+      if (!disposedRef.current) setStartingJobFor(prev => prev === incidentId ? null : prev);
+    }
   }
+
+  const activeJobId = isActiveJob(analysisJob) ? analysisJob.id : null;
+  const jobIncidentId = selected?.id;
+  useEffect(() => {
+    if (activeJobId == null || jobIncidentId == null) return;
+    const controller = new AbortController();
+    let nextPoll;
+    const stillCurrent = () => !controller.signal.aborted && selectedIdRef.current === jobIncidentId;
+    async function poll() {
+      try {
+        const job = await request(`/incidents/${jobIncidentId}/analysis-jobs/${activeJobId}`, {
+          signal: controller.signal,
+        });
+        if (!stillCurrent()) return;
+        if (job?.id !== activeJobId || job?.incident_id !== jobIncidentId ||
+            !['queued', 'running', 'completed', 'failed'].includes(job.state)) {
+          throw new Error('Сервер вернул состояние другого задания или неизвестный статус');
+        }
+        setJobPollError(null);
+        setJobUpdates(prev => ({ ...prev, [jobIncidentId]: job }));
+        if (job.state === 'completed') {
+          await loadIncidentDetail(jobIncidentId, job);
+          if (stillCurrent()) loadRef.current();
+          return;
+        }
+        if (job.state === 'failed') return;
+      } catch (e) {
+        if (!stillCurrent()) return;
+        setJobPollError({ incidentId: jobIncidentId, message: e.message });
+      }
+      if (stillCurrent()) nextPoll = setTimeout(poll, JOB_POLL_MS);
+    }
+    poll();
+    return () => {
+      controller.abort();
+      clearTimeout(nextPoll);
+    };
+    // Замыкание зависит только от пары инцидент–задание, не от фазы queued/running.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeJobId, jobIncidentId]);
 
   async function changeStatus(status) {
     if (!selected || status === selected.status) return;
@@ -459,6 +526,7 @@ export default function App({ user, onLogout }) {
   }
 
   const handleSelectIncident = (incident) => {
+    selectedIdRef.current = incident.id;
     // [2] клик по уже выбранному инциденту не сбрасывает панель результата
     const sameId = selected?.id === incident.id;
     setSelected(incident);
@@ -506,10 +574,10 @@ export default function App({ user, onLogout }) {
 
       {activeTab === 'incidents' ? <>
         <section className="stats">
-          <div className="stat"><span>Всего инцидентов</span><b>{stats.total}</b><em>за всё время</em></div>
-          <div className="stat critical"><span>Критические</span><b>{stats.critical}</b><em>требуют внимания</em></div>
-          <div className="stat high"><span>Высокий риск</span><b>{stats.high}</b><em>приоритетный анализ</em></div>
-          <div className="stat"><span>Активные</span><b>{stats.active}</b><em>не закрыты</em></div>
+          <div className="stat"><span>Всего инцидентов</span><b>{stats?.total ?? '—'}</b><em>за всё время</em></div>
+          <div className="stat critical"><span>Критические</span><b>{stats?.critical ?? '—'}</b><em>требуют внимания</em></div>
+          <div className="stat high"><span>Высокий риск</span><b>{stats?.high ?? '—'}</b><em>приоритетный анализ</em></div>
+          <div className="stat"><span>Активные</span><b>{stats?.active ?? '—'}</b><em>не закрыты</em></div>
         </section>
         <section className="workspace">
           <div className="panel incidents-panel">
@@ -518,14 +586,23 @@ export default function App({ user, onLogout }) {
             </div>
             {/* [15] Мультиселект-фильтры: клик по чипу — toggle, можно несколько в группе;
                 пустой выбор группы = показывать все значения (семантика «Все» без кнопки) */}
-            <div className="filters"><div className="search">⌕<input placeholder="Поиск по инцидентам..." value={search} onChange={e => setSearch(e.target.value)} /></div><div className="filter-group"><span className="filter-group-label">Статус</span><div className="filter-tabs">{Object.entries(STATUS_LABELS).map(([value, label]) => <button key={value} className={statusFilter.includes(value) ? 'selected' : ''} onClick={() => toggleFilterValue(setStatusFilter, value)}>{label}</button>)}</div></div><div className="filter-group"><span className="filter-group-label">Критичность</span><div className="filter-tabs">{Object.entries(SEVERITY_LABELS).map(([value, label]) => <button key={value} className={severityFilter.includes(value) ? 'selected' : ''} onClick={() => toggleFilterValue(setSeverityFilter, value)}>{label}</button>)}</div></div>
+            <div className="filters"><div className="search">⌕<input placeholder="Поиск по инцидентам..." value={search} onChange={e => { setPageOffset(0); setSearch(e.target.value); }} /></div><div className="filter-group"><span className="filter-group-label">Статус</span><div className="filter-tabs">{Object.entries(STATUS_LABELS).map(([value, label]) => <button key={value} className={statusFilter.includes(value) ? 'selected' : ''} onClick={() => toggleFilterValue(setStatusFilter, value)}>{label}</button>)}</div></div><div className="filter-group"><span className="filter-group-label">Критичность</span><div className="filter-tabs">{Object.entries(SEVERITY_LABELS).map(([value, label]) => <button key={value} className={severityFilter.includes(value) ? 'selected' : ''} onClick={() => toggleFilterValue(setSeverityFilter, value)}>{label}</button>)}</div></div>
               {/* [16] Счётчик и сброс — делают мультиселект-фильтры заметнее */}
-              <span className="filter-count">Показано: {filtered.length}{filtersActive ? ` из ${incidents.length}` : ''}</span>
+              {currentPage && <span className="filter-count">Показано: {pageFirst}–{pageLast} из {pageTotal}</span>}
               {filtersActive && (
-                <button className="filter-reset" title="Сбросить статус, критичность и поиск" onClick={() => { setStatusFilter([]); setSeverityFilter([]); setSearch(''); }}>✕ Сбросить</button>
+                <button className="filter-reset" title="Сбросить статус, критичность и поиск" onClick={() => { setPageOffset(0); setStatusFilter([]); setSeverityFilter([]); setSearch(''); }}>✕ Сбросить</button>
               )}
             </div>
-            {loading ? <div className="empty">Загрузка данных...</div> : filtered.length === 0 ? <div className="empty"><div className="empty-icon">✓</div><h3>Инцидентов пока нет</h3><p>Инциденты создаются при срабатывании правил корреляции на событиях с wazuh-агентов ВМ — выполните сценарий из docs/E2E_SCENARIOS.md.</p></div> : <div className="incident-list">{filtered.map(i => <button className={`incident-row ${selected?.id === i.id ? 'selected-row' : ''}`} key={i.id} onClick={() => handleSelectIncident(i)}><div className={`risk-dot ${i.severity}`}></div><div className="incident-main"><div className="incident-title"><strong>#{i.id} · {i.title}</strong><Severity value={i.severity}/></div><p>{i.description || 'Описание отсутствует'}{i.attack_type ? ` · ${i.attack_type}` : ''}</p><span>Риск: {i.risk_score}{i.asset?.criticality ? ` · ${i.asset.criticality}` : ''} · {formatDate(i.created_at)}</span></div><Status value={i.status}/><span className="chevron">›</span></button>)}</div>}
+            {pageLoading ? <div className="empty">Загрузка данных...</div> : !currentPage ? null : incidents.length === 0 ? <div className="empty"><div className="empty-icon">✓</div><h3>{filtersActive ? 'По фильтрам ничего не найдено' : 'Инцидентов пока нет'}</h3><p>Инциденты создаются при срабатывании правил корреляции на событиях с wazuh-агентов ВМ — выполните сценарий из docs/E2E_SCENARIOS.md.</p></div> : <div className="incident-list">{incidents.map(i => <button className={`incident-row ${selected?.id === i.id ? 'selected-row' : ''}`} key={i.id} onClick={() => handleSelectIncident(i)}><div className={`risk-dot ${i.severity}`}></div><div className="incident-main"><div className="incident-title"><strong>#{i.id} · {i.title}</strong><Severity value={i.severity}/></div><p>{i.description || 'Описание отсутствует'}{i.attack_type ? ` · ${i.attack_type}` : ''}</p><span>Риск: {i.risk_score}{i.asset?.criticality ? ` · ${i.asset.criticality}` : ''} · {formatDate(i.created_at)}</span></div><Status value={i.status}/><span className="chevron">›</span></button>)}</div>}
+            {currentPage && (pageTotal > PAGE_SIZE || pageOffset > 0) && (
+              <nav className="filter-tabs" aria-label="Страницы ленты инцидентов">
+                <button type="button" disabled={pageLoading || pageOffset === 0}
+                  onClick={() => setPageOffset(offset => Math.max(0, offset - PAGE_SIZE))}>Назад</button>
+                <span>Страница {Math.floor(pageOffset / PAGE_SIZE) + 1}</span>
+                <button type="button" disabled={pageLoading || pageOffset + PAGE_SIZE >= pageTotal}
+                  onClick={() => setPageOffset(offset => offset + PAGE_SIZE)}>Далее</button>
+              </nav>
+            )}
           </div>
           <div className="panel detail-panel">
             {!selected ? <div className="detail-empty"><div className="radar">◉</div><h2>Выберите инцидент</h2><p>Здесь появятся контекст события, результат оценки риска и интеллектуальная рекомендация Qwen2.5-3B.</p></div> : <>
@@ -615,8 +692,11 @@ export default function App({ user, onLogout }) {
                   (LLM недетерминирована, повторный анализ — нормальное действие оператора);
                   [16] на закрытом инциденте анализ недоступен до возврата в работу */}
               <div className="analyze-row">
-                <button className="analyze" onClick={runAnalysis} disabled={anyBusy || analysisDone || incidentClosed}>
-                  {analyzing ? <><span className="spinner"></span> Выполняется анализ...</> :
+                <button className="analyze" onClick={runAnalysis} disabled={anyBusy || analysisDone || incidentClosed || foreignOwner || detailLoading}>
+                  {analyzing ? <><span className="spinner"></span> {
+                    analysisJob?.state === 'queued' ? 'Анализ в очереди' :
+                    analysisJob?.state === 'running' ? 'Выполняется анализ...' : 'Планируется анализ...'
+                  }</> :
                    incidentClosed ? 'Инцидент закрыт — верните в работу' :
                    analysisDone ? '✓ Анализ выполнен' :
                    '✦ Запустить интеллектуальный анализ'}
@@ -625,13 +705,22 @@ export default function App({ user, onLogout }) {
                   <button
                     className="link-btn analyze-rerun"
                     onClick={runAnalysis}
-                    disabled={anyBusy}
+                    disabled={anyBusy || foreignOwner || detailLoading}
                     title="Запустить повторный LLM-анализ — модель недетерминирована, результат может отличаться"
                   >
                     ↻ Повторить анализ
                   </button>
                 )}
               </div>
+
+              {analysisJob?.state === 'failed' && (
+                <div className="alert error" role="alert">
+                  Анализ не завершился{analysisJob.error ? `: ${analysisJob.error}` : ''}
+                </div>
+              )}
+              {jobPollError?.incidentId === selected?.id && analyzing && (
+                <small role="status">Не удалось проверить задание. Повторяем запрос статуса.</small>
+              )}
 
               {analysis && (
                 <div className={`analysis-result${analyzing ? ' busy-dim' : ''}`}>

@@ -128,3 +128,12 @@ describe('SeverityFactors', () => {
     expect(screen.queryByTestId('sf-risk')).toBeNull();
   });
 });
+
+it('explains separately when True Positive raises the incident severity', () => {
+  render(<SeverityFactors factors={{
+    severity: 'medium',
+    computed_severity: 'low',
+    auto_decision: { state: 'escalated', detail: 'True Positive: критичность повышена с low до medium.' },
+  }} />);
+  expect(screen.getByTestId('sf-auto-escalation')).toHaveTextContent('критичность повышена с low до medium');
+});

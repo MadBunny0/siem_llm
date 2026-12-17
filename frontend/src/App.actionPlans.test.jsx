@@ -39,7 +39,7 @@ it('prepares just the selected recommendation without dispatch, and an admin can
   let plans = [];
   request.mockImplementation(async (path, options) => {
     switch (path) {
-      case '/incidents': return [summary];
+      case '/incidents/page?limit=50&offset=0': return { items: [summary], total: 1, limit: 50, offset: 0, summary: { total: 1 } };
       case '/health': return { status: 'ok' };
       case '/incidents/11': return detail({ action_plans: plans });
       case '/incidents/11/prepare-action':
@@ -77,7 +77,7 @@ it('prepares just the selected recommendation without dispatch, and an admin can
 it('does not present or dispatch a previously opened route after switching incidents', async () => {
   request.mockImplementation(async path => {
     switch (path) {
-      case '/incidents': return [summary, second];
+      case '/incidents/page?limit=50&offset=0': return { items: [summary, second], total: 2, limit: 50, offset: 0, summary: { total: 2 } };
       case '/health': return { status: 'ok' };
       case '/incidents/11': return detail({ action_plans: [proposal] });
       case '/incidents/22': return { ...second, analyses: [], analysis_version: 0, events: [], action_plans: [] };
