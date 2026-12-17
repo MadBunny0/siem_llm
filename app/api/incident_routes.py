@@ -5,8 +5,6 @@
 общие хелперы доступа/валидации — в app/api/common.py.
 """
 
-from datetime import datetime, timezone
-
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
@@ -19,12 +17,20 @@ from app.api.common import (
     get_incident_or_404,
 )
 from app.db import get_db
-from app.models import Analysis, Incident, User
-from app.schemas import ExecuteActionIn, IncidentDetailOut, IncidentOut, IncidentStatusIn
+from app.models import Incident, ResponsePlan, User
+from app.schemas import (
+    ExecuteActionIn, IncidentDetailOut, IncidentOut, IncidentStatusIn,
+    PrepareActionIn, ResponsePlanOut,
+)
 from app.services.audit import audit
 from app.services.auth import get_current_user, require_admin
 from app.services.auto_analysis import run_auto_analysis
-from app.services.execution import execute_real_action, undo_incident_real_actions
+from app.services.execution import (
+    LIVE_ATTEMPT_STATES, WAZUH_AR_COMMANDS, claim_response, dispatch_response, undo_incident_real_actions,
+)
+from app.services.response_plans import (
+    PlanUnavailable, analysis_version, lock_incident, prepare_route, public_plan, response_scope,
+)
 from app.services.network_zones import resolve_source_zones
 
 router = APIRouter()
@@ -104,6 +110,16 @@ def incident_detail(
     detail.source_zones = resolve_source_zones(
         db, (event.src_ip for event in incident.events)
     )
+    detail.analysis_version = analysis_version(db, incident_id)
+    if incident.status != "closed":
+        plans = db.scalars(
+            select(ResponsePlan).where(
+                ResponsePlan.incident_id == incident_id,
+                ResponsePlan.analysis_version == detail.analysis_version,
+                ResponsePlan.state == "prepared",
+            ).order_by(ResponsePlan.id.desc())
+        )
+        detail.action_plans = [ResponsePlanOut.model_validate(public_plan(plan)) for plan in plans]
     return detail
 
 
@@ -193,89 +209,143 @@ async def analyze(
     return {"incident_id": incident.id, "analysis": {"scheduled": True}}
 
 
+def _lock_open_response(db: Session, incident_id: int) -> Incident:
+    incident = lock_incident(db, incident_id)
+    if incident is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    ensure_incident_open(incident, "действия реагирования недоступны")
+    return incident
+
+
+@router.post("/incidents/{incident_id}/prepare-action")
+def prepare_action(
+    incident_id: int,
+    payload: PrepareActionIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Resolve and save a single preview. This endpoint never dispatches."""
+    incident = _lock_open_response(db, incident_id)
+    _ensure_incident_access(incident, user, assign=True)
+    if analysis_version(db, incident_id) != payload.analysis_version:
+        raise HTTPException(status_code=409, detail="Анализ обновился. Откройте свежую карточку.")
+
+    action = payload.action
+    playbook, validation = _validate_with_playbook(db, incident, action)
+    pending = validation.get("requires_confirmation", False)
+    plan, reason = None, None
+    if not (validation["approved"] or pending):
+        reason = validation["reason"]
+    elif playbook is None or action not in WAZUH_AR_COMMANDS:
+        reason = "Для действия нет поддерживаемого сценария исполнения."
+    else:
+        try:
+            route = prepare_route(response_scope(incident, action))
+        except PlanUnavailable as exc:
+            reason = str(exc)
+        else:
+            previous = db.scalars(
+                select(ResponsePlan).where(
+                    ResponsePlan.incident_id == incident_id,
+                    ResponsePlan.analysis_version == payload.analysis_version,
+                    ResponsePlan.action == action, ResponsePlan.state == "prepared",
+                ).order_by(ResponsePlan.id.desc())
+            ).all()
+            for old in previous:
+                if (
+                    plan is None and old.route == route and old.playbook_id == playbook.id
+                    and old.requires_confirmation == pending
+                ):
+                    plan = old
+                else:
+                    old.state = "superseded"
+            if plan is None:
+                plan = ResponsePlan(
+                    incident_id=incident_id, analysis_version=payload.analysis_version,
+                    action=action, route=route, requires_confirmation=pending,
+                    playbook_id=playbook.id, requested_by=user.username,
+                )
+                db.add(plan)
+                db.flush()
+    if plan is not None:
+        preview = public_plan(plan)
+        execution = _not_executed("pending_confirmation" if pending else "manual_run",
+                                  action, validation["reason"], playbook)
+        event = "response_plan_prepared"
+        details = {**preview, "by": user.username}
+    else:
+        preview = None
+        execution = {**_not_executed("blocked", action, reason, playbook),
+                     "state": "not_started", "result": reason}
+        event = "response_plan_not_prepared"
+        details = {"action": action, "reason": reason, "by": user.username}
+    audit(event, details, db=db, incident_id=incident_id, user_id=user.id)
+    db.commit()
+    return {"incident_id": incident_id, "action": action, "plan": preview,
+            "validation": validation, "execution": execution}
+
+
+def _submit_action(
+    db: Session, incident_id: int, payload: ExecuteActionIn, user: User,
+    *, admin_confirmation: bool,
+) -> dict:
+    incident = _lock_open_response(db, incident_id)
+    _ensure_incident_access(incident, user, assign=True)
+    plan = db.get(ResponsePlan, payload.plan_id, populate_existing=True)
+    if (
+        plan is None or plan.incident_id != incident_id
+        or plan.analysis_version != payload.analysis_version or plan.action != payload.action
+    ):
+        raise HTTPException(status_code=409, detail="План не соответствует выбранному действию.")
+    if plan.state != "prepared":
+        raise HTTPException(status_code=409, detail="План уже использован или заменён.")
+    if analysis_version(db, incident_id) != plan.analysis_version:
+        raise HTTPException(status_code=409, detail="Анализ обновился. Подготовьте новый план.")
+    if plan.requires_confirmation != admin_confirmation:
+        raise HTTPException(status_code=409, detail="Используйте предусмотренный для этого плана маршрут.")
+    playbook, validation = _validate_with_playbook(db, incident, plan.action)
+    if bool(validation.get("requires_confirmation")) != plan.requires_confirmation:
+        raise HTTPException(status_code=409, detail="Требования к подтверждению изменились.")
+    if admin_confirmation:
+        playbook, validation = _validate_with_playbook(db, incident, plan.action, admin_confirmed=True)
+    if not validation["approved"] or playbook is None or playbook.id != plan.playbook_id:
+        raise HTTPException(status_code=409, detail="Политика или сценарий изменились. Подготовьте новый план.")
+    try:
+        # Comparison only: the command will use the saved route, never this
+        # newly read scope or another agent found under the old name.
+        current_scope = response_scope(incident, plan.action)
+    except PlanUnavailable:
+        current_scope = None
+    if current_scope != plan.route["scope"]:
+        raise HTTPException(status_code=409, detail="События или цель изменились. Подготовьте новый план.")
+
+    action, by = plan.action, user.username
+    playbook_fields = {
+        "playbook": playbook.name, "playbook_description": playbook.description,
+        "playbook_steps": playbook.steps,
+    }
+    attempt = claim_response(db, incident, plan, by)
+    if attempt is None:
+        raise HTTPException(status_code=409,
+                            detail="Для этой цели уже есть попытка с неподтверждённым эффектом. Повтора нет.")
+    attempt_id, metadata = attempt
+    execution = dispatch_response(db, incident_id, action, attempt_id, metadata, validation,
+                                  playbook_fields, confirmed_by=by if admin_confirmation else None)
+    if admin_confirmation:
+        execution["confirmed_by"] = by
+    result = {"action": action, "validation": validation, "execution": execution}
+    return {"incident_id": incident_id, **result, "results": [result]}
+
+
 @router.post("/incidents/{incident_id}/confirm-action")
 def confirm_action(
     incident_id: int,
+    payload: ExecuteActionIn,
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ):
-    """Подтверждение администратором отложенных действий (§3.4, p:17, p:102).
-
-    Выполняет ВСЕ действия из последней рекомендации по инциденту, которые
-    разрешены политикой уровня риска (из БД) и для которых зарегистрирован
-    playbook. Ответ — список результатов по каждому действию. Закрытый
-    инцидент подтверждению недоступен (stage-16).
-
-    Stage-23: исполнение — только реальное, через Wazuh active response
-    (как в execute-action): подтверждение администратора снимает
-    pending_confirmation и запускает настоящие реакции на ВМ актива.
-    """
-    incident = get_incident_or_404(db, incident_id)
-    # закрытый инцидент — только возврат в работу (stage-16, фидбек)
-    ensure_incident_open(incident, "подтверждение действий недоступно")
-
-    analysis = db.scalar(
-        select(Analysis)
-        .where(Analysis.incident_id == incident_id)
-        .order_by(Analysis.created_at.desc())
-    )
-    if not analysis or not analysis.recommended_action:
-        raise HTTPException(status_code=404, detail="No pending recommendation found")
-
-    action_list = [a.strip() for a in str(analysis.recommended_action).split(",") if a.strip()]
-    results: list[dict] = []
-    for action in action_list:
-        playbook, validation = _validate_with_playbook(db, incident, action, admin_confirmed=True)
-        execution = (
-            execute_real_action(
-                db, incident, validation["action"], requested_by=admin.username, playbook=playbook
-            )
-            if validation["approved"]
-            else _not_executed("blocked", action, validation["reason"], playbook)
-        )
-        audit(
-            "action_confirmed_by_admin",
-            {"action": action, "validation": validation, "execution": execution},
-            db=db,
-            incident_id=incident.id,
-        )
-        results.append({"action": action, "validation": validation, "execution": execution})
-
-    # Перезапись сохранённого анализа (stage-18, фидбек): состояние
-    # «подтверждено и исполнено» должно быть видно всем операторам после
-    # перезагрузки — плашка «Требуется подтверждение» не должна возвращаться.
-    # переприсвоение JSON-колонок обязательно — см. common.py
-    raw = dict(analysis.response_raw or {})
-    if isinstance(raw.get("results"), list):
-        confirm_by_action = {r["action"]: r for r in results}
-        raw["results"] = [
-            {
-                **item,
-                "validation": confirm_by_action[item["action"]]["validation"],
-                # confirmed_by — кто снял pending_confirmation (аудит в UI)
-                "execution": {
-                    **confirm_by_action[item["action"]]["execution"],
-                    "confirmed_by": admin.username,
-                },
-            }
-            if isinstance(item, dict) and item.get("action") in confirm_by_action
-            else item
-            for item in raw["results"]
-        ]
-    # верхнеуровневые compat-ключи — валидация/исполнение первого
-    # confirm-результата (как в ответе endpoint'а)
-    raw["validation"] = results[0]["validation"]
-    raw["execution"] = results[0]["execution"]
-    analysis.response_raw = raw
-
-    db.commit()
-    return {
-        "incident_id": incident.id,
-        "results": results,
-        # совместимость с прежним форматом ответа: первый результат
-        "validation": results[0]["validation"],
-        "execution": results[0]["execution"],
-    }
+    """Confirm precisely one prepared plan; never infer action from the latest analysis."""
+    return _submit_action(db, incident_id, payload, admin, admin_confirmation=True)
 
 
 @router.post("/incidents/{incident_id}/execute-action")
@@ -285,82 +355,8 @@ def execute_action(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Ручной запуск playbook-действия (stage-12; stage-15: владелец инцидента или админ).
-
-    Запуск действия — работа с инцидентом: свободный инцидент закрепляется за
-    исполнителем, чужой аналитику недоступен (403), админ — без ограничений.
-    Закрытый инцидент действиям недоступен (stage-16).
-    DVE проверяет действие; требование подтверждения критического актива
-    снимает только администратор (admin_confirmed по роли): аналитик на
-    критическом активе получает pending_confirmation (§3.4, p:102).
-
-    Stage-23: исполнение — ТОЛЬКО реальное, через Wazuh active response API
-    (services/execution.py): менеджер доставляет AR-команду агенту на ВМ актива,
-    скрипт меняет состояние узла по-настоящему. Режим симуляции (dry run,
-    stage-12…20) удалён по явной команде пользователя 2026-11-05 — реакции
-    на учебном стенде выполняются только по-настоящему. Успешная доставка
-    команды сохраняет отметку в incident.manual_actions (stage-18, фидбек)
-    с целью реакции — состояние кнопок видно всем операторам с сервера.
-    """
-    incident = get_incident_or_404(db, incident_id)
-    # закрытый инцидент — только возврат в работу (stage-16, фидбек)
-    ensure_incident_open(incident, "выполнение действий недоступно")
-    _ensure_incident_access(incident, user, assign=True)
-
-    action = payload.action.strip()
-    playbook, validation = _validate_with_playbook(
-        db, incident, action, admin_confirmed=user.role == "admin"
-    )
-    if validation["approved"]:
-        execution = execute_real_action(
-            db, incident, validation["action"], requested_by=user.username, playbook=playbook
-        )
-    elif validation.get("requires_confirmation"):
-        # Аналитик запустил действие на критическом активе — как в анализе:
-        # сохраняется до подтверждения администратора
-        execution = _not_executed(
-            "pending_confirmation", validation["action"], validation["reason"], playbook
-        )
-    else:
-        execution = _not_executed("blocked", action, validation["reason"], playbook)
-    if execution.get("executed"):
-        # Отметка ручного запуска в карте инцидента — состояние кнопок видно
-        # всем операторам (stage-18, фидбек). Отметка ставится только при
-        # фактическом запуске: pending_confirmation/blocked её не пишут;
-        # real — если Wazuh Manager принял команду (stage-23), иначе кнопка
-        # остаётся доступной для повторного запуска. Для real дополнительно
-        # сохраняется цель реакции (IP/учётка/актив) — stage-23.
-        # переприсвоение JSON-колонок обязательно — см. common.py
-        mark = {
-            "mode": execution["mode"],
-            "at": datetime.now(timezone.utc).isoformat(),
-            "by": user.username,
-        }
-        if execution.get("target"):
-            mark["target"] = execution["target"]
-        incident.manual_actions = {
-            **(incident.manual_actions or {}),
-            action: mark,
-        }
-    audit(
-        "action_executed_manually",
-        {
-            "action": action,
-            "validation": validation,
-            "execution": execution,
-            "by": user.username,
-            "role": user.role,
-        },
-        db=db,
-        incident_id=incident.id,
-    )
-    db.commit()
-    return {
-        "incident_id": incident.id,
-        "action": action,
-        "validation": validation,
-        "execution": execution,
-    }
+    """Submit one prepared plan that does not require the administrator route."""
+    return _submit_action(db, incident_id, payload, user, admin_confirmation=False)
 
 
 @router.post("/incidents/{incident_id}/reset-actions")
@@ -369,40 +365,19 @@ def reset_actions(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Сброс отметок ручных запусков playbook-действий (stage-18, фидбек).
-
-    Очищает incident.manual_actions: оператор может переиграть реакцию
-    заново, состояние кнопок сбрасывается у ВСЕХ пользователей (отметки
-    хранятся на сервере). Права — как у операций реагирования без захвата
-    владения: владелец или админ; свободный инцидент доступен любому
-    аналитику, analyst_id не изменяется. Закрытый инцидент — 409 (как у
-    остальных операций реагирования, stage-16).
-
-    Перед сбросом отметок система пытается отменить обратимые реакции
-    через Wazuh Manager. Для необратимых действий результат содержит
-    rollback_not_supported: команда не отправляется, отметки об отмене нет.
-    """
-    incident = get_incident_or_404(db, incident_id)
-    # закрытый инцидент — только возврат в работу (stage-16, фидбек)
-    ensure_incident_open(incident, "сброс действий недоступен")
+    """Reset UI marks without claiming rollback based on a manager receipt."""
+    incident = _lock_open_response(db, incident_id)
     _ensure_incident_access(incident, user, assign=False)
-    # откат реальных реакций (best-effort): исполненные отмены помечаются
-    # undone_at/undone_by в metadata_json записей ResponseAction
-    undo_results = undo_incident_real_actions(db, incident, requested_by=user.username)
-    # полное переприсвоение (переприсвоение JSON-колонок обязательно —
-    # см. common.py); NULL → {}
-    incident.manual_actions = {}
-    audit(
-        "incident_actions_reset",
-        {"by": user.username, "undo": undo_results},
-        db=db,
-        incident_id=incident.id,
-        user_id=user.id,
-    )
-    db.commit()
-    return {
-        "incident_id": incident.id,
-        "reset": True,
-        "manual_actions": {},
-        "undo": undo_results,
+    by, user_id = user.username, user.id
+    undo_results = undo_incident_real_actions(db, incident, requested_by=by)
+    incident = _lock_open_response(db, incident_id)
+    _ensure_incident_access(incident, user, assign=False)
+    marks = {
+        action: mark for action, mark in (incident.manual_actions or {}).items()
+        if isinstance(mark, dict) and mark.get("state") in LIVE_ATTEMPT_STATES
     }
+    incident.manual_actions = marks
+    audit("incident_actions_reset", {"by": by, "undo": undo_results},
+          db=db, incident_id=incident_id, user_id=user_id)
+    db.commit()
+    return {"incident_id": incident_id, "reset": True, "manual_actions": marks, "undo": undo_results}

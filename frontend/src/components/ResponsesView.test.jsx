@@ -18,6 +18,8 @@ const mockRequest = vi.fn(async (path) => {
             target: '192.168.56.102',
             at: '2026-11-05T10:05:00Z',
             by: 'soc_lead',
+            state: 'manager_accepted',
+            rollback_state: 'delivery_unknown',
             incident_id: 7,
           },
         ],
@@ -58,6 +60,8 @@ describe('ResponsesView — рендер', () => {
     expect(blockRow.textContent).toContain('Блокировка IP');
     expect(blockRow.textContent).toContain('192.168.56.102');
     expect(blockRow.textContent).toContain('soc_lead');
+    expect(blockRow).toHaveTextContent('Принято менеджером, исполнение не подтверждено');
+    expect(blockRow).toHaveTextContent('Доставка отката неизвестна');
     // пассивные отметки без цели — только подписи
     expect(screen.getByTestId('resp-monitor-3').textContent).toContain('Наблюдение');
     expect(screen.getByTestId('resp-collect_evidence-3').textContent).toContain('Сбор артефактов');
@@ -67,6 +71,6 @@ describe('ResponsesView — рендер', () => {
   it('пустой ответ — подсказка, как реакция появляется', async () => {
     mockRequest.mockImplementationOnce(async () => []);
     render(<ResponsesView request={mockRequest} />);
-    expect(await screen.findByText('Активных реакций нет')).toBeTruthy();
+    expect(await screen.findByText('Попыток реагирования нет')).toBeTruthy();
   });
 });

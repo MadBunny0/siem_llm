@@ -7,7 +7,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 import { actionRuDescription, actionShortLabel, analysisFromHistory, analysisResults, applyIncidentFilters,
-         canConfirmAction, canRunAction, confPct, formatDate, formatPlaybookSteps,
+         canRunAction, confPct, formatDate, formatPlaybookSteps,
          initiatedByBadge, pendingReasonText,
          PLAYBOOK_ACTIONS, recommendedActionCodes,
          resultExecutionBadge, resultNeedsConfirmation, resultValidationBadge,
@@ -26,6 +26,8 @@ import PlaybooksView from './components/PlaybooksView.jsx';
 // stage-23 (реальные реакции через Wazuh active response): вкладка «Реакции (ВМ)»
 import ResponsesView from './components/ResponsesView.jsx';
 import { request } from './api.js';
+import { ActionPlanPreview } from './components/ActionPlanPreview.jsx';
+import { actionPlanRequest, reactionStateLabel, resetOutcomeMessage } from './lib/actionPlans.js';
 import { ANALYSIS_BLOCK_LABELS, TABS, TAB_META, latestAnalysis } from './constants.js';
 
 // [legacy-cleanup] Сравнение JSON-представлений для no-op setState в поллинге:
@@ -61,8 +63,8 @@ export default function App({ user, onLogout }) {
   const [incidentDetail, setIncidentDetail] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [statusBusy, setStatusBusy] = useState(false);
-  const [confirmBusy, setConfirmBusy] = useState(false);
-  const [confirmedAction, setConfirmedAction] = useState(false);
+  const [actionPreview, setActionPreview] = useState(null);
+  const actionRequestRef = useRef(false);
   // Диалог итогового Summary при закрытии инцидента (фидбек заказчика
   // 2026-11-18): { draft } — редактируемое резюме, предзаполняется из
   // последнего анализа LLM; null — диалог закрыт
@@ -119,8 +121,12 @@ export default function App({ user, onLogout }) {
       setIncidentDetail(detail);
       // [2] Восстановление последней рекомендации: если свежего анализа нет,
       // панель результата собирается из последнего анализа истории.
-      const last = latestAnalysis(detail?.analyses);
-      if (last) setAnalysis(prev => prev || analysisFromHistory(last));
+      const last = detail?.analyses?.find(item => item.id === detail.analysis_version) ||
+        latestAnalysis(detail?.analyses);
+      const next = last ? { ...analysisFromHistory(last), version: last.id } : null;
+      setAnalysis(prev => prev?.version === next?.version && prev?.fromHistory === false
+        ? { ...next, fromHistory: false }
+        : next);
     } catch (e) {
       if (reqId === detailReqRef.current) setError(e.message);
     } finally {
@@ -130,7 +136,7 @@ export default function App({ user, onLogout }) {
 
   useEffect(() => {
     setIncidentDetail(null);
-    setConfirmedAction(false);
+    setActionPreview(null);
     // [2] при смене инцидента результат предыдущего сбрасывается, затем панель
     // восстанавливается из истории нового инцидента (в loadIncidentDetail)
     setAnalysis(null);
@@ -183,8 +189,10 @@ export default function App({ user, onLogout }) {
   async function refreshAll() {
     if (refreshing) return;
     setRefreshing(true);
+    const incidentId = selected?.id;
     try {
       await load();
+      if (incidentId && selectedIdRef.current === incidentId) await loadIncidentDetail(incidentId);
     } finally {
       setRefreshing(false);
     }
@@ -220,17 +228,20 @@ export default function App({ user, onLogout }) {
   // смена статуса, повторный анализ, запуск и подтверждение действий.
   const incidentClosed = selected?.status === 'closed';
 
-  const pendingConfirmation = !!(
-    !confirmedAction && (
-      // свежий анализ: results по каждому действию (Stage 11) или validation/execution (старый формат)
-      resultsNeedConfirmation(analysisResults(analysis)) ||
-      // последний сохранённый анализ: бэкенд кладёт results в response_raw — плашка работает и после перезагрузки
-      (lastDetailAnalysis && (
-        resultsNeedConfirmation(analysisResults(lastDetailAnalysis.response_raw)) ||
-        resultsNeedConfirmation(analysisResults(lastDetailAnalysis))
-      ))
-    )
-  );
+  const detailMatchesSelection = incidentDetail?.id === selected?.id;
+  const analysisVersion = detailMatchesSelection ? incidentDetail?.analysis_version : null;
+  const actionPlans = Number.isInteger(analysisVersion)
+    ? (incidentDetail.action_plans || []).filter(plan => plan.analysis_version === analysisVersion)
+    : [];
+  const previewPlan = actionPreview?.incidentId === selected?.id
+    ? actionPlans.find(plan => plan.id === actionPreview.planId)
+    : null;
+  const actionBlocked = incidentClosed || foreignOwner || anyBusy || statusBusy || detailLoading ||
+    !!executeBusy || !Number.isInteger(analysisVersion);
+  const pendingConfirmation = actionPlans.some(plan => plan.requires_confirmation) ||
+    (analysis?.version === analysisVersion && resultsNeedConfirmation(
+      analysisResults(analysis).filter(r => !incidentDetail?.manual_actions?.[r.action])
+    ));
 
   // [17] Ручной режим (medium/high/critical): есть действия, ожидающие запуска
   // оператором — конвейер показывает Playbook как активный этап
@@ -267,7 +278,7 @@ export default function App({ user, onLogout }) {
     if (!selected) return;
     // [5а] Предыдущий результат не сбрасываем: на время запроса он остаётся виден
     // затемнённым (.busy-dim), чтобы панель результата не «моргала».
-    setAnalyzing(true); setError(''); setConfirmedAction(false);
+    setAnalyzing(true); setError(''); setActionPreview(null);
     const polledId = selected.id;
     // [18] Отметка времени ДО POST: «свежим» считаем только анализ, созданный
     // после запуска, — прошлые записи и автоанализы не подхватываются.
@@ -296,7 +307,7 @@ export default function App({ user, onLogout }) {
           if (found) {
             // Панель из записи истории, но fromHistory: false — кнопка анализа
             // показывает «✓ Анализ выполнен», бейдж «вручную» придёт из response_raw.
-            setAnalysis({ ...analysisFromHistory(found), fromHistory: false });
+            setAnalysis({ ...analysisFromHistory(found), version: found.id, fromHistory: false });
             await load();
             await loadIncidentDetail(polledId);
             return;
@@ -338,128 +349,99 @@ export default function App({ user, onLogout }) {
     finally { setStatusBusy(false); }
   }
 
-  async function confirmPendingAction() {
-    if (!selected) return;
-    setConfirmBusy(true);
-    try {
-      const result = await request(`/incidents/${selected.id}/confirm-action`, { method: 'POST' });
-      // Stage 11: новый формат ответа — results по каждому действию;
-      // старый формат — validation/execution верхнего уровня.
-      const confirmResults = analysisResults(result);
-      setAnalysis(prev => (prev
-        ? {
-            ...prev,
-            validation: result?.validation ?? prev.validation,
-            execution: result?.execution ?? prev.execution,
-            results: confirmResults.length ? confirmResults : prev.results,
-          }
-        : prev));
-      setConfirmedAction(true);
-      if (confirmResults.length) {
-        const realCount = confirmResults.filter(r => r.execution?.executed).length;
-        const actions = confirmResults.map(r => r.action || '—').join(', ');
-        setToast(`Подтверждено: ${confirmResults.length} действий исполнено, из них реальных: ${realCount} (${actions})`);
-      } else {
-        setToast(result?.execution?.executed
-          ? `Действие выполнено: ${result.execution.action || result.execution.mode || 'готово'}`
-          : 'Действие подтверждено администратором');
-      }
-      setTimeout(() => setToast(''), 3500);
-      await loadIncidentDetail(selected.id);
-      await load();
-    } catch (e) { setError(e.message); }
-    finally { setConfirmBusy(false); }
-  }
-
-  // Ручной запуск playbook-действия: POST /incidents/{id}/execute-action.
-  // DVE повторно проверяет действие; stage-23 — исполнение всегда реальное:
-  // Wazuh Manager доставляет AR-команду агенту на ВМ актива.
-  async function executeAction(action) {
-    if (!selected || !action || executeBusy) return;
+  async function prepareAction(action) {
+    if (!selected || !action || actionBlocked || actionRequestRef.current) return;
+    const incidentId = selected.id;
+    const existing = actionPlans.find(plan => plan.action === action);
+    if (existing) {
+      setActionPreview({ incidentId, planId: existing.id });
+      return;
+    }
+    actionRequestRef.current = true;
     setExecuteBusy(action);
-    setError('');
+    setActionPreview(null);
     try {
-      const result = await request(`/incidents/${selected.id}/execute-action`, {
+      const result = await request(`/incidents/${incidentId}/prepare-action`, {
         method: 'POST',
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action, analysis_version: analysisVersion }),
       });
-      // [16]/[23] Успех = реальное исполнение (команда принята менеджером) или
-      // пассивное действие; reason — человекочитаемая причина, не ошибка.
-      const success = result?.execution?.executed === true;
-      if (success) {
-        // [23] человекочитаемый результат доставки AR-команды («Команда
-        // block-ip add <IP> принята Wazuh Manager…») — в тосте явно назван
-        // канал (Wazuh active response), чтобы оператор помнил про реальный
-        // эффект на ВМ
-        const detail = result.execution?.result || actionRuDescription(action);
-        showToast(`Команда отправлена на ВМ через Wazuh active response: ${detail}`);
-      } else if (result?.execution?.mode === 'pending_confirmation') {
-        showErrorToast(`Действие отложено: ${result?.execution?.reason || 'требуется подтверждение администратора'}`);
-      } else {
-        // [23] у real-режима result — человекочитаемая причина («Реальное
-        // исполнение недоступно: …»); reason может быть машинным кодом
-        const reason = result?.execution?.result || result?.execution?.reason || result?.validation?.reason || 'действие не выполнено';
-        showErrorToast(`Не выполнено: ${reason}`);
+      if (selectedIdRef.current !== incidentId) return;
+      if (!result?.plan) {
+        showErrorToast(result?.execution?.result || result?.validation?.reason || 'Маршрут не подготовлен');
+        return;
       }
-      // Обновляем бейджи у соответствующего результата (validation/execution из ответа).
-      // [16] При успехе помечаем совпавший результат run_manually: кнопка «Выполнить»
-      // сменяется отметкой «Выполнено». Только при успехе — при
-      // pending_confirmation/blocked отметка не ставится.
-      // [18] Дубль отметки ведёт сервер (Incident.manual_actions): она попадает
-      // в состояние через loadIncidentDetail(selected.id) ниже и видна всем операторам.
-      const executionPatch = success
-        ? { ...result.execution, run_manually: true }
-        : (result?.execution ?? null);
-      setAnalysis(prev => {
-        if (!prev) return prev;
-        const patch = r => (r.action === action
-          ? { ...r, validation: result?.validation ?? r.validation, execution: executionPatch ?? r.execution }
-          : r);
-        if (Array.isArray(prev.results) && prev.results.length) {
-          return { ...prev, results: prev.results.map(patch) };
-        }
-        return {
-          ...prev,
-          validation: result?.validation ?? prev.validation,
-          execution: executionPatch ?? prev.execution,
-        };
-      });
-      await loadIncidentDetail(selected.id);
-      await load();
+      // Открываем маршрут только по сохранённому ID из свежей карточки, а не
+      // подставляем цель/адресата из рекомендации или из состояния формы.
+      await loadIncidentDetail(incidentId);
+      if (selectedIdRef.current === incidentId) {
+        setActionPreview({ incidentId, planId: result.plan.id });
+      }
     } catch (e) {
-      showErrorToast(`Не удалось выполнить действие: ${e.message}`);
+      if (selectedIdRef.current === incidentId) {
+        showErrorToast(e.message);
+        await loadIncidentDetail(incidentId);
+      }
     } finally {
+      actionRequestRef.current = false;
       setExecuteBusy(null);
     }
   }
 
-  // [18] Сброс серверных отметок «действие запускали вручную»: POST /reset-actions
-  // очищает Incident.manual_actions (владелец/админ; чужой аналитик → 403,
-  // закрытый инцидент → 409). [23] попутно выполняет обратные AR-команды
-  // (откат реальных реакций на ВМ; best-effort). Деталь перезагружаем —
-  // кнопки снова активны.
-  async function resetActionMarks() {
-    if (!selected) return;
+  async function dispatchAction() {
+    if (!previewPlan || actionBlocked || actionRequestRef.current ||
+        selectedIdRef.current !== actionPreview?.incidentId) return;
+    const submission = actionPlanRequest(previewPlan, analysisVersion, isAdmin);
+    if (!submission) return;
+    const incidentId = actionPreview.incidentId;
+    actionRequestRef.current = true;
+    setExecuteBusy(previewPlan.action);
     try {
-      const data = await request(`/incidents/${selected.id}/reset-actions`, { method: 'POST' });
-      await loadIncidentDetail(selected.id);
-      const undo = Array.isArray(data?.undo) ? data.undo : [];
-      const unsupported = undo.filter(u => u.reason === 'rollback_not_supported');
-      const failed = undo.filter(u => u.executed === false && u.reason !== 'rollback_not_supported');
-      const reverted = undo.filter(u => u.executed === true).length;
-      const messages = ['Отметки выполненных действий сброшены'];
-      if (reverted) messages.push(`Реакций отменено: ${reverted}`);
-      for (const action of unsupported) {
-        messages.push((action.detail || `Отмена ${action.action} не предусмотрена`).replace(/\.$/, ''));
-      }
-      if (failed.length) {
-        messages.push(`Не удалось отменить реакции: ${failed.map(u => u.action).join(', ')}`);
-        showErrorToast(messages.join('. '));
+      const result = await request(`/incidents/${incidentId}/${submission.path}`, {
+        method: 'POST',
+        body: JSON.stringify(submission.body),
+      });
+      if (selectedIdRef.current !== incidentId) return;
+      const state = result?.execution?.state;
+      const message = reactionStateLabel(state);
+      if (state === 'manager_accepted' || state === 'confirmed') {
+        showToast(message);
       } else {
-        showToast(messages.join('. '));
+        const detail = result?.execution?.result;
+        showErrorToast(detail ? `${message}: ${detail}` : message);
       }
     } catch (e) {
-      showErrorToast(e.message);
+      if (selectedIdRef.current === incidentId) showErrorToast(e.message);
+    } finally {
+      if (selectedIdRef.current === incidentId) {
+        setActionPreview(null);
+        await loadIncidentDetail(incidentId);
+      }
+      actionRequestRef.current = false;
+      setExecuteBusy(null);
+    }
+  }
+
+  async function resetActionMarks() {
+    if (!selected || actionBlocked || actionRequestRef.current) return;
+    const incidentId = selected.id;
+    actionRequestRef.current = true;
+    setExecuteBusy('reset');
+    try {
+      const data = await request(`/incidents/${incidentId}/reset-actions`, { method: 'POST' });
+      if (selectedIdRef.current !== incidentId) return;
+      await loadIncidentDetail(incidentId);
+      const undo = Array.isArray(data?.undo) ? data.undo : [];
+      const message = resetOutcomeMessage(undo);
+      if (undo.some(row => ['delivery_unknown', 'dispatching', 'not_started'].includes(row.state))) {
+        showErrorToast(message);
+      } else {
+        showToast(message);
+      }
+    } catch (e) {
+      if (selectedIdRef.current === incidentId) showErrorToast(e.message);
+    } finally {
+      actionRequestRef.current = false;
+      setExecuteBusy(null);
     }
   }
 
@@ -554,8 +536,8 @@ export default function App({ user, onLogout }) {
                 <summary>Роль аналитика — как работать с инцидентом</summary>
                 <ol>
                   <li>Запустите интеллектуальный анализ (кнопка ниже) — анализ выполняется в фоне, результат появится в панели сам. Действия анализ только рекомендует — их запускает оператор.</li>
-                  <li>При критическом активе DVE откладывает опасное действие — его подтверждает АДМИНИСТРАТОР кнопкой «Подтвердить и выполнить».</li>
-                  <li>Запуск действия — РЕАЛЬНАЯ реакция на ВМ актива через Wazuh active response (кнопка ▶ или блок «Все действия playbook»).</li>
+                  <li>При критическом активе аналитик подготавливает маршрут; только администратор может проверить его и отправить команду.</li>
+                  <li>Приём команды менеджером Wazuh не подтверждает, что агент её исполнил.</li>
                   <li>Меняйте статус инцидента кнопками блока «Изменить статус».</li>
                 </ol>
               </details>
@@ -621,13 +603,9 @@ export default function App({ user, onLogout }) {
                        'Рекомендованное действие превышает уровень автономности и ожидает вашего одобрения.'}
                     </span>
                   </div>
-                  {isAdmin ? (
-                    <button className="primary" onClick={confirmPendingAction} disabled={confirmBusy || incidentClosed}>
-                      {confirmBusy ? '◌ Выполняется...' : '✓ Подтвердить и выполнить'}
-                    </button>
-                  ) : (
-                    <span className="pending-waiting">Ожидает подтверждения администратора</span>
-                  )}
+                  <span className="pending-waiting">
+                    Подготовьте или откройте маршрут нужного действия.
+                  </span>
                 </div>
               )}
 
@@ -743,66 +721,35 @@ export default function App({ user, onLogout }) {
                       <div className="proposed-empty">Действий не предложено</div>
                     ) : resultItems.map((r, index) => {
                     const validationBadge = resultValidationBadge(r);
-                    const executionBadge = resultExecutionBadge(r);
-                    // [1] Одна главная кнопка по состоянию результата: ожидает подтверждения →
-                    // «Подтвердить и выполнить», одобрено → «Выполнить: <русское описание>»,
-                    // заблокировано → кнопки нет (виден reason).
-                    const needsConfirm = resultNeedsConfirmation(r);
-                    // [15] Подтверждение отложенного — только админ; ручной запуск
-                    // одобренного — админ или владелец инцидента (незакреплённый
-                    // закрепляется при запуске). DVE-политика всё равно проверяется
-                    // на бэкенде; stage-23 — исполнение всегда реальное (Wazuh AR).
-                    // [16] На закрытом инциденте обе кнопки недоступны.
-                    const canConfirm = canConfirmAction(r, isAdmin, incidentClosed);
-                    const canExecute = canRunAction(r, {
-                      isAdmin,
-                      username: user?.username || null,
-                      ownerUsername: incidentDetail?.analyst?.username || null,
-                      incidentClosed,
-                    });
-                    // [18] «Выполнено»: run_manually из React-состояния или серверная
-                    // отметка manual_actions (видна всем операторам)
-                    const isDone = r.execution?.run_manually === true || !!manualRuns[r.action];
+                    const mark = manualRuns[r.action];
+                    const responseState = mark?.state || r.execution?.state;
+                    const recordedAttempt = mark || responseState || r.execution?.mode === 'real';
+                    const executionBadge = recordedAttempt
+                      ? { cls: 'badge-pending', text: reactionStateLabel(responseState) }
+                      : resultExecutionBadge(r);
+                    const canPrepare = !foreignOwner && !incidentClosed && analysis?.version === analysisVersion && (
+                      resultNeedsConfirmation(r) || canRunAction(r, {
+                        isAdmin,
+                        username: user?.username || null,
+                        ownerUsername: incidentDetail?.analyst?.username || null,
+                        incidentClosed,
+                      })
+                    );
                     return (
                       <div className="result-item" key={`${r.action || 'result'}-${index}`}>
                         <div className="result-head-row">
                           <span className="result-action">{r.action || 'действие'}</span>
                           <b className={validationBadge.cls}>{validationBadge.text}</b>
                           <b className={executionBadge.cls}>{executionBadge.text}</b>
-                          {canConfirm && (
-                            <button
-                              className="exec-btn exec-confirm"
-                              onClick={confirmPendingAction}
-                              disabled={confirmBusy}
-                              title="Действие ожидает подтверждения администратора"
-                            >
-                              {confirmBusy
-                                ? <><span className="spinner spinner-sm"></span> Выполняется...</>
-                                : '✓ Подтвердить и выполнить'}
-                            </button>
-                          )}
-                          {/* [16]/[18] Действие уже запускали вручную: кнопка сменяется
-                              отметкой «Выполнено» */}
-                          {isDone ? (
+                          {!mark && canPrepare && (
                             <button
                               className="exec-btn exec-run"
-                              disabled
-                              title="Действие уже запускали вручную; повторный запуск — после «Сбросить»"
+                              onClick={() => prepareAction(r.action)}
+                              disabled={actionBlocked}
                             >
-                              ✓ Выполнено
-                            </button>
-                          ) : canExecute && (
-                            /* Ручной запуск одобренного DVE действия — владелец инцидента или администратор;
-                               [18] на кнопке только короткая подпись — полное описание строкой ниже и в tooltip */
-                            <button
-                              className="exec-btn exec-run"
-                              onClick={() => executeAction(r.action)}
-                              disabled={!!executeBusy}
-                              title={`Реальная реакция на ВМ актива через Wazuh active response: ${actionRuDescription(r.action)}`}
-                            >
-                              {executeBusy === r.action
-                                ? <><span className="spinner spinner-sm"></span> Выполняется...</>
-                                : <>▶ {actionShortLabel(r.action)}</>}
+                              {actionPlans.some(plan => plan.action === r.action)
+                                ? 'Открыть маршрут'
+                                : 'Подготовить маршрут'}
                             </button>
                           )}
                         </div>
@@ -812,16 +759,9 @@ export default function App({ user, onLogout }) {
                         {r.execution?.playbook_description && (
                           <small className="playbook-desc">Сценарий: {r.execution.playbook_description}</small>
                         )}
-                        {/* [15]/[23] Шаги сценария — «команды» действия: manual_run —
-                            шаги запустит оператор кнопкой «▶ Выполнить», иначе
-                            сценарий уже исполнялся (реально) */}
                         {formatPlaybookSteps(r.execution?.playbook_steps).length > 0 && (
                           <div className="result-steps">
-                            <label>
-                              {r.execution?.mode === 'manual_run'
-                                ? 'Шаги сценария (запустит оператор):'
-                                : 'Шаги сценария (выполнено):'}
-                            </label>
+                            <label>Шаги сценария</label>
                             <ol>
                               {formatPlaybookSteps(r.execution.playbook_steps).map((line, i) => (
                                 <li key={i}>{line}</li>
@@ -836,58 +776,6 @@ export default function App({ user, onLogout }) {
                     );
                   })}
                   </div>
-                  {/* [18] Все действия playbook — отдельный бокс рядом с предложенными
-                      действиями: пользователю доступны все кнопки плейбука; отметки
-                      «Выполнено» серверные (Incident.manual_actions) — видны всем операторам */}
-                  <div className="playbook-actions-box">
-                    <div className="box-label-row">
-                      <span className="box-label">Все действия playbook</span>
-                      {Object.keys(manualRuns).length > 0 && (
-                        <button
-                          className="link-btn"
-                          onClick={resetActionMarks}
-                          title="Сбросить серверные отметки «Выполнено» у кнопок playbook этого инцидента"
-                        >
-                          Сбросить
-                        </button>
-                      )}
-                    </div>
-                    {/* [23] Исполнение всегда реальное: команда уходит в Wazuh
-                        Manager (active response) и исполняется на ВМ актива */}
-                    <div className="playbook-actions-grid">
-                      {PLAYBOOK_ACTIONS.map(a => {
-                        const runDone = !!manualRuns[a];
-                        return (
-                          <button
-                            key={a}
-                            className={`pb-action-btn${runDone ? ' done' : ''}`}
-                            onClick={() => executeAction(a)}
-                            disabled={runDone || !!executeBusy || incidentClosed || foreignOwner}
-                            title={runDone
-                              ? `Действие выполнил: ${manualRuns[a].by || '—'} · ${formatDate(manualRuns[a].at)}`
-                              : actionRuDescription(a)}
-                          >
-                            {runDone ? '✓ Выполнено' : actionShortLabel(a)}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    {/* [18] Сводка «кто что запустил» прямо в карточке — серверные
-                        отметки, видны всем операторам */}
-                    {Object.keys(manualRuns).length > 0 && (
-                      <div className="playbook-actions-done">
-                        {Object.entries(manualRuns).map(([action, info]) => (
-                          <span key={action} className="chip">
-                            {actionShortLabel(action)} — {info?.by || '—'}
-                            {info?.target ? ` → ${info.target}` : ''}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    <small className="playbook-actions-hint">
-                      Запуск проверяется DVE; действие исполняется на ВМ актива через Wazuh active response. Свободный инцидент закрепляется за вами.
-                    </small>
-                  </div>
                   {/* [15] Сырой JSON убран под сворачиваемый блок: технические данные
                       не должны сбивать с толку — человекочитаемая часть (бейджи DVE,
                       русские описания, reason) остаётся сверху */}
@@ -897,6 +785,56 @@ export default function App({ user, onLogout }) {
                   </details>
                 </div>
               )}
+
+              <div className="playbook-actions-box">
+                <div className="box-label-row">
+                  <span className="box-label">Действия playbook</span>
+                  {Object.keys(manualRuns).length > 0 && (
+                    <button className="link-btn" onClick={resetActionMarks} disabled={actionBlocked}>
+                      Сбросить реакции
+                    </button>
+                  )}
+                </div>
+                <div className="playbook-actions-grid">
+                  {PLAYBOOK_ACTIONS.map(action => {
+                    const mark = manualRuns[action];
+                    const hasPlan = actionPlans.some(plan => plan.action === action);
+                    return (
+                      <button
+                        key={action}
+                        className={`pb-action-btn${mark ? ' done' : ''}`}
+                        onClick={() => prepareAction(action)}
+                        disabled={!!mark || actionBlocked}
+                        title={mark ? reactionStateLabel(mark.state) : actionRuDescription(action)}
+                      >
+                        {actionShortLabel(action)}{hasPlan ? ' · открыть маршрут' : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+                {Object.keys(manualRuns).length > 0 && (
+                  <div className="playbook-actions-done">
+                    {Object.entries(manualRuns).map(([action, info]) => (
+                      <span key={action} className="chip">
+                        {actionShortLabel(action)} — {reactionStateLabel(info?.state)}
+                        {info?.target ? ` · ${info.target}` : ''}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <small className="playbook-actions-hint">
+                  Сначала проверяются цель и агент. Команда не отправляется, пока вы не проверите сохранённый маршрут.
+                </small>
+              </div>
+
+              <ActionPlanPreview
+                plan={previewPlan}
+                version={analysisVersion}
+                isAdmin={isAdmin}
+                busy={actionBlocked}
+                onCancel={() => setActionPreview(null)}
+                onDispatch={dispatchAction}
+              />
 
               <div className="section">
                 <label>Хронология событий {(incidentDetail?.events || []).length}</label>

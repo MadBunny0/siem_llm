@@ -253,8 +253,27 @@ class Playbook(Base):
     )
 
 
+# Immutable scope made visible to the operator before any dispatch.
+class ResponsePlan(Base):
+    __tablename__ = "response_plans"
+    __table_args__ = (Index("ix_response_plans_incident_version", "incident_id", "analysis_version"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), nullable=False)
+    # Analysis.id is the version; 0 means no saved analysis yet.
+    analysis_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    action: Mapped[str] = mapped_column(String(100), nullable=False)
+    playbook_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    route: Mapped[dict] = mapped_column(JSON, nullable=False)
+    requires_confirmation: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    requested_by: Mapped[str] = mapped_column(String(100), nullable=False)
+    state: Mapped[str] = mapped_column(String(20), default="prepared", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+
+
 # ---------------------------------------------------------------------------
-# Сущность ResponseAction — выполненные ответные действия
+# Сущность ResponseAction — журнал попыток ответных действий
 # ---------------------------------------------------------------------------
 class ResponseAction(Base):
     __tablename__ = "response_actions"

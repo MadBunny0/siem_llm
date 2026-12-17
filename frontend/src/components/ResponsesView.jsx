@@ -1,17 +1,9 @@
-// Вкладка «Реакции (ВМ)» (stage-23): активные реальные реакции playbook —
-// команды, принятые Wazuh Manager (active response) и ещё не отменённые
-// («Сбросить реакции» в карточке инцидента выполняет обратные AR-команды,
-// после чего записи исчезают отсюда). Источник — GET /responses/state:
-// агрегат по всем инцидентам, группировка {актив, инцидент}. Обновление
-// каждые 10 с + кнопка «Обновить» (пауза, когда вкладка браузера скрыта —
-// legacy-cleanup). Отдельный файл — интеграция с App минимальна: компонент
-// получает request как prop (fetch-обёртка с JWT живёт в api.js; тот же
-// проп используют тесты — мок без сети). См. docs/E2E_STAND.md,
-// docs/E2E_SCENARIOS.md.
-
+// Журнал отправки реакций, а не сведения о состоянии машин.
 import React, { useState } from 'react';
 import { useListResource } from '../hooks/useListResource.js';
 import { formatDate, RESPONSE_ACTION_RU } from '../lib/helpers.js';
+
+import { reactionStateLabel, rollbackStateLabel } from '../lib/actionPlans.js';
 
 const REFRESH_MS = 10000;
 
@@ -29,9 +21,8 @@ function ResponsesView({ request }) {
         <div>
           <h2>Реакции на ВМ</h2>
           <p>
-            Активные реальные реакции: Wazuh Manager принял команду (active response)
-            и доставил её агенту актива. Отменяются кнопкой «Сбросить реакции» в карточке
-            инцидента{updatedAt ? ` · обновлено: ${formatDate(updatedAt)}` : ''}
+            Журнал команд реагирования и отката. Приём команды Wazuh Manager
+            не подтверждает её исполнение агентом{updatedAt ? ` · обновлено: ${formatDate(updatedAt)}` : ''}
           </p>
         </div>
         <button className="ghost" onClick={load} disabled={loading}>{loading ? <><span className="spinner spinner-dark"></span> Обновление...</> : '↻ Обновить'}</button>
@@ -42,8 +33,8 @@ function ResponsesView({ request }) {
       ) : items.length === 0 ? (
         <div className="empty">
           <div className="empty-icon">⬡</div>
-          <h3>Активных реакций нет</h3>
-          <p>Запустите действие в режиме «Реально» из карточки инцидента — реакция появится здесь до отмены.</p>
+          <h3>Попыток реагирования нет</h3>
+          <p>Отправленные в карточке инцидента команды и результаты попыток отправки появятся здесь.</p>
         </div>
       ) : (
         <div className="responses-grid">
@@ -66,7 +57,8 @@ function ResponsesView({ request }) {
                       {a.target ? <>: <b>{a.target}</b></> : null}
                     </span>
                     <span className="responses-meta">
-                      {a.by || '—'} · {formatDate(a.at)}
+                      {reactionStateLabel(a.state)} · {a.by || '—'} · {formatDate(a.at)}
+                      {a.rollback_state ? <><br />{rollbackStateLabel(a.rollback_state)}</> : null}
                     </span>
                   </div>
                 ))}

@@ -44,6 +44,30 @@ def make_alert(**overrides):
     return alert
 
 
+def prepare_response(client, incident_id, action, **kwargs):
+    base = f"{API}/incidents/{incident_id}"
+    version = client.get(base, **kwargs).json()["analysis_version"]
+    return client.post(
+        f"{base}/prepare-action", json={"action": action, "analysis_version": version},
+        **kwargs,
+    )
+
+
+def submit_response(client, incident_id, plan, **kwargs):
+    route = "confirm-action" if plan["requires_confirmation"] else "execute-action"
+    return client.post(
+        f"{API}/incidents/{incident_id}/{route}",
+        json={"plan_id": plan["id"], "analysis_version": plan["analysis_version"],
+              "action": plan["action"]},
+        **kwargs,
+    )
+
+
+def make_response_alert(**overrides):
+    """Match the explicit responder ID in the test Wazuh registry."""
+    return make_alert(**({"agent": {"id": "099", "name": "test-host"}} | overrides))
+
+
 @pytest.fixture
 def client(client):
     """Базовый client (conftest) + обход авторизации: фейковый пользователь
@@ -319,7 +343,7 @@ def test_analysis_context_curated_ecs_and_events_total(client, db_session, engin
     assert captured["severity"] == stored["severity"]
 
 
-def test_manual_playbook_execution_for_high(client, db_session, engine, monkeypatch):
+def test_manual_playbook_execution_for_high(client, db_session, engine, monkeypatch, wazuh_mock):
     """stage-17/23: для инцидента high анализ только рекомендует (manual_run),
     действие выполняет оператор через POST /execute-action — stage-23:
     исполнение всегда реальное. collect_evidence теперь физическое
@@ -334,7 +358,7 @@ def test_manual_playbook_execution_for_high(client, db_session, engine, monkeypa
     # актив с агентом (wazuh_mock знает test-host) — иначе real-режим вернёт no_target
     db_session.add(Asset(name="test-host", type="server", criticality="high"))
     db_session.commit()
-    incident_id = client.post(f"{API}/ingest/wazuh", json=make_alert()).json()["incident_id"]
+    incident_id = client.post(f"{API}/ingest/wazuh", json=make_response_alert()).json()["incident_id"]
 
     async def fake_analyze(context):
         return {
@@ -355,18 +379,26 @@ def test_manual_playbook_execution_for_high(client, db_session, engine, monkeypa
     raw = db_session.query(Analysis).filter_by(incident_id=incident_id).one().response_raw
     assert raw["results"][0]["execution"]["mode"] == "manual_run"
 
-    run = client.post(
-        f"{API}/incidents/{incident_id}/execute-action",
-        json={"action": "collect_evidence"},
-    )
+    assert client.post(
+        f"{API}/playbooks",
+        json={"name": "collect_evidence", "allowed_actions": ["collect_evidence"]},
+    ).status_code in {200, 201}
+    prepared = prepare_response(client, incident_id, "collect_evidence")
+    assert prepared.status_code == 200
+    run = submit_response(client, incident_id, prepared.json()["plan"])
     assert run.status_code == 200
     body = run.json()
     assert body["validation"]["approved"] is True
     # collect_evidence физическое (правка №3, 2026-11-29): AR-команда на ВМ
     # актива + внутренний снимок в реакции
-    assert body["execution"]["executed"] is True
+    assert body["execution"]["executed"] is False
+    assert body["execution"]["state"] == "manager_accepted"
     assert body["execution"]["mode"] == "real"
-    assert body["execution"]["targets"][0]["command"] == "!collect-evidence.sh"
+    assert body["execution"]["snapshot"]["incident_id"] == incident_id
+    requests = [payload for method, path, payload in wazuh_mock.requests
+                if method == "PUT" and path.startswith("/active-response")]
+    assert len(requests) == 1
+    assert requests[0]["command"] == "!collect-evidence.sh"
 
 
 def test_analyze_incident_llm_unavailable(client, db_session, engine, monkeypatch):
@@ -402,36 +434,31 @@ def test_analyze_incident_llm_unavailable(client, db_session, engine, monkeypatc
     )
 
 
-def test_confirm_action_without_analysis(client, db_session):
-    """POST /confirm-action — 404 без инцидента и 404 без анализа."""
+def test_confirm_action_requires_exact_plan(client, db_session):
+    """A missing or body-less approval can never dispatch a reaction."""
     seed_rule(db_session)
     incident_id = client.post(f"{API}/ingest/wazuh", json=make_alert()).json()["incident_id"]
-
-    missing = client.post(f"{API}/incidents/99999/confirm-action")
-    assert missing.status_code == 404
-
-    # инцидент существует, но LLM-анализ ещё не выполнялся
-    resp = client.post(f"{API}/incidents/{incident_id}/confirm-action")
-    assert resp.status_code == 404
+    body = {"plan_id": 1, "analysis_version": 0, "action": "monitor"}
+    assert client.post(f"{API}/incidents/99999/confirm-action", json=body).status_code == 404
+    assert client.post(f"{API}/incidents/{incident_id}/confirm-action").status_code == 422
+    response = client.post(f"{API}/incidents/{incident_id}/confirm-action", json=body)
+    assert response.status_code in {404, 409}
 
 
-def test_confirm_action_updates_saved_analysis(client, db_session, engine, monkeypatch, wazuh_mock):
-    """POST /confirm-action (stage-18, фидбек): подтверждение администратором
-    перезаписывает response_raw сохранённого анализа — в results появляются
-    свежие validation/execution с confirmed_by; плашка «Требуется
-    подтверждение» не возвращается после перезагрузки у ЛЮБОГО оператора.
-    stage-23: подтверждённое действие исполняется РЕАЛЬНО (Wazuh API — фейк)."""
+
+def test_confirm_action_after_saved_analysis(client, db_session, engine, monkeypatch, wazuh_mock):
+    """Результат реального API отличает одобрение и приём команды от исполнения."""
     from sqlalchemy.orm import sessionmaker
 
-    from app.models import Analysis, Asset, Incident
+    from app.models import Analysis, Asset
 
     seed_rule(db_session)
     db_session.add(Asset(name="crit-host", type="server", criticality="critical"))
     db_session.commit()
-    incident_id = client.post(f"{API}/ingest/wazuh", json=make_alert()).json()["incident_id"]
-    incident = db_session.get(Incident, incident_id)
-    incident.asset_id = db_session.query(Asset).filter_by(name="crit-host").one().id
-    db_session.commit()
+    incident_id = client.post(
+        f"{API}/ingest/wazuh",
+        json=make_response_alert(agent={"id": "003", "name": "crit-host"}),
+    ).json()["incident_id"]
     client.post(f"{API}/playbooks", json={"name": "block_ip", "allowed_actions": ["block_ip"]})
     # агент у актива есть — AR-команда доставляется (фейк менеджера)
     wazuh_mock.agents.append({"id": "003", "name": "crit-host", "status": "active"})
@@ -457,27 +484,21 @@ def test_confirm_action_updates_saved_analysis(client, db_session, engine, monke
     raw = db_session.query(Analysis).filter_by(incident_id=incident_id).one().response_raw
     assert raw["results"][0]["execution"]["mode"] == "pending_confirmation"
 
-    # админ подтверждает — действие исполняется РЕАЛЬНО (stage-23, Wazuh — фейк)
-    confirm = client.post(f"{API}/incidents/{incident_id}/confirm-action")
-    assert confirm.status_code == 200
-    assert confirm.json()["results"][0]["execution"]["mode"] == "real"
-    assert confirm.json()["results"][0]["execution"]["executed"] is True
+    prepared = prepare_response(client, incident_id, "block_ip")
+    assert prepared.status_code == 200
+    plan = prepared.json()["plan"]
+    assert plan["requires_confirmation"] is True
+    assert plan["analysis_version"] == db_session.query(Analysis).filter_by(incident_id=incident_id).one().id
 
-    # сохранённый анализ перезаписан: pending больше нет, есть confirmed_by
-    db_session.expire_all()  # объект закэширован сессией — перечитать из БД
-    updated = db_session.query(Analysis).filter_by(incident_id=incident_id).one()
-    results = updated.response_raw["results"]
-    assert results[0]["execution"]["mode"] == "real"
-    assert results[0]["execution"]["confirmed_by"] == "tester"
-    # верхнеуровневые compat-ключи — от первого confirm-результата
-    assert updated.response_raw["validation"]["approved"] is True
-    assert updated.response_raw["execution"]["mode"] == "real"
-    # условие resultsNeedConfirmation больше не срабатывает
-    assert not any(
-        r["validation"].get("requires_confirmation")
-        or r["execution"].get("mode") == "pending_confirmation"
-        for r in results
-    )
+    confirm = submit_response(client, incident_id, plan)
+    assert confirm.status_code == 200
+    assert confirm.json()["execution"]["state"] == "manager_accepted"
+    assert confirm.json()["execution"]["executed"] is False
+
+    detail = client.get(f"{API}/incidents/{incident_id}").json()
+    assert detail["analysis_version"] == plan["analysis_version"]
+    assert not detail["action_plans"]
+
 
 
 def test_correlation_rules_crud(client):
@@ -1444,26 +1465,25 @@ def test_execute_action_manual(client, db_session):
     # актив с агентом (wazuh_mock знает test-host) — иначе real-режим вернёт no_target
     db_session.add(Asset(name="test-host", type="server", criticality="high"))
     db_session.commit()
-    incident_id = client.post(f"{API}/ingest/wazuh", json=make_alert()).json()["incident_id"]
+    incident_id = client.post(f"{API}/ingest/wazuh", json=make_response_alert()).json()["incident_id"]
 
     # без зарегистрированного playbook действие блокируется с причиной
-    blocked = client.post(
-        f"{API}/incidents/{incident_id}/execute-action", json={"action": "block_ip"}
-    )
+    blocked = prepare_response(client, incident_id, "block_ip")
     assert blocked.status_code == 200
     assert blocked.json()["validation"]["approved"] is False
-    assert blocked.json()["execution"]["mode"] == "blocked"
+    assert blocked.json()["plan"] is None
 
     # после регистрации playbook — команда доставляется в Wazuh (фейк, stage-23)
     client.post(f"{API}/playbooks", json={"name": "block_ip", "allowed_actions": ["block_ip"]})
-    ok = client.post(
-        f"{API}/incidents/{incident_id}/execute-action", json={"action": "block_ip"}
-    )
+    prepared = prepare_response(client, incident_id, "block_ip")
+    assert prepared.status_code == 200
+    ok = submit_response(client, incident_id, prepared.json()["plan"])
     assert ok.status_code == 200
     body = ok.json()
     assert body["validation"]["approved"] is True
     assert body["execution"]["mode"] == "real"
-    assert body["execution"]["executed"] is True
+    assert body["execution"]["executed"] is False
+    assert body["execution"]["state"] == "manager_accepted"
     assert body["action"] == "block_ip"
 
 
@@ -1482,29 +1502,30 @@ def test_execute_action_records_manual_state(client, db_session):
     seed_rule(db_session)
     db_session.add(Asset(name="test-host", type="server", criticality="high"))
     db_session.commit()
-    incident_id = client.post(f"{API}/ingest/wazuh", json=make_alert()).json()["incident_id"]
+    incident_id = client.post(f"{API}/ingest/wazuh", json=make_response_alert()).json()["incident_id"]
     client.post(f"{API}/playbooks", json={"name": "block_ip", "allowed_actions": ["block_ip"]})
 
-    resp = client.post(
-        f"{API}/incidents/{incident_id}/execute-action", json={"action": "block_ip"}
-    )
+    prepared = prepare_response(client, incident_id, "block_ip")
+    assert prepared.status_code == 200
+    resp = submit_response(client, incident_id, prepared.json()["plan"])
     assert resp.status_code == 200
     assert resp.json()["execution"]["mode"] == "real"
-    assert resp.json()["execution"]["executed"] is True
+    assert resp.json()["execution"]["executed"] is False
+    assert resp.json()["execution"]["state"] == "manager_accepted"
 
     detail = client.get(f"{API}/incidents/{incident_id}").json()
     mark = detail["manual_actions"]["block_ip"]
-    assert mark["mode"] == "real"
+    assert mark["state"] == "manager_accepted"
     assert mark["by"] == "tester"  # фейковый пользователь из фикстуры client
     assert mark["at"]  # момент запуска зафиксирован
     assert mark["target"] == "192.0.2.10"  # цель реакции (stage-23)
 
 
-def test_execute_action_blocked_and_pending_do_not_record(client, db_session):
+def test_prepare_action_blocked_and_pending_do_not_record(client, db_session, wazuh_mock):
     """Заблокированное DVE действие и отложенное до подтверждения
     НЕ сохраняют отметку в manual_actions — она пишется только при
     фактическом исполнении (доставленной AR-команде, stage-23)."""
-    from app.models import Asset, Incident, Playbook
+    from app.models import Asset, Playbook
 
     seed_rule(db_session)
 
@@ -1512,10 +1533,9 @@ def test_execute_action_blocked_and_pending_do_not_record(client, db_session):
     blocked_id = client.post(
         f"{API}/ingest/wazuh", json=make_alert(data={"srcip": "192.0.2.21", "dstuser": "b"})
     ).json()["incident_id"]
-    blocked = client.post(
-        f"{API}/incidents/{blocked_id}/execute-action", json={"action": "disable_account"}
-    )
-    assert blocked.json()["execution"]["mode"] == "blocked"
+    blocked = prepare_response(client, blocked_id, "disable_account")
+    assert blocked.json()["validation"]["approved"] is False
+    assert blocked.json()["plan"] is None
     assert not client.get(f"{API}/incidents/{blocked_id}").json()["manual_actions"]
 
     # pending_confirmation: аналитик + критический актив + block_ip
@@ -1526,55 +1546,49 @@ def test_execute_action_blocked_and_pending_do_not_record(client, db_session):
     asset = Asset(name="crit-db", type="server", criticality="critical")
     db_session.add(asset)
     db_session.commit()
+    wazuh_mock.agents.append({"id": "003", "name": "crit-db", "status": "active"})
     pending_id = client.post(
-        f"{API}/ingest/wazuh", json=make_alert(data={"srcip": "192.0.2.22", "dstuser": "p"})
+        f"{API}/ingest/wazuh",
+        json=make_response_alert(agent={"id": "003", "name": "crit-db"},
+                                 data={"srcip": "192.0.2.22", "dstuser": "p"}),
     ).json()["incident_id"]
-    incident = db_session.get(Incident, pending_id)
-    incident.asset_id = asset.id
-    db_session.commit()
 
     app.dependency_overrides[get_current_user] = lambda: User(
         id=2, username="analyst1", role="analyst"
     )
-    pending = client.post(
-        f"{API}/incidents/{pending_id}/execute-action", json={"action": "block_ip"}
-    )
-    assert pending.json()["execution"]["mode"] == "pending_confirmation"
+    pending = prepare_response(client, pending_id, "block_ip")
+    assert pending.json()["plan"]["requires_confirmation"] is True
     assert not client.get(f"{API}/incidents/{pending_id}").json()["manual_actions"]
 
 
-def test_reset_actions_clears_manual_state_and_audits(client, db_session):
-    """POST /incidents/{id}/reset-actions (stage-18 + откат stage-23): сброс
-    отметок manual_actions с аудитом; реальная реакция отменяется обратной
-    AR-командой (best-effort), результаты — в ответе."""
-    from app.models import Asset, Incident
+def test_reset_actions_audits_accepted_rollback(client, db_session):
+    """В журнал попадает запрос отмены, а не неподтверждённый результат."""
+    from app.models import Asset
 
     seed_rule(db_session)
     db_session.add(Asset(name="test-host", type="server", criticality="high"))
     db_session.commit()
-    incident_id = client.post(f"{API}/ingest/wazuh", json=make_alert()).json()["incident_id"]
+    incident_id = client.post(f"{API}/ingest/wazuh", json=make_response_alert()).json()["incident_id"]
     client.post(f"{API}/playbooks", json={"name": "block_ip", "allowed_actions": ["block_ip"]})
-    client.post(f"{API}/incidents/{incident_id}/execute-action", json={"action": "block_ip"})
+    prepared = prepare_response(client, incident_id, "block_ip")
+    assert prepared.status_code == 200
+    assert submit_response(client, incident_id, prepared.json()["plan"]).status_code == 200
 
     resp = client.post(f"{API}/incidents/{incident_id}/reset-actions")
     assert resp.status_code == 200
     data = resp.json()
     assert data["reset"] is True
-    assert data["manual_actions"] == {}
-    # реальная реакция block_ip отменена обратной командой (delete)
     assert len(data["undo"]) == 1
     assert data["undo"][0]["action"] == "block_ip"
-    assert data["undo"][0]["executed"] is True
-
-    # состояние в БД очищено (полное переприсвоение JSON-колонки)
-    assert db_session.get(Incident, incident_id).manual_actions == {}
+    assert data["undo"][0]["executed"] is False
+    assert data["undo"][0]["state"] == "manager_accepted"
 
     logs = client.get(f"{API}/audit-logs").json()
     entry = next(a for a in logs if a["event_type"] == "incident_actions_reset")
     assert entry["incident_id"] == incident_id
     assert entry["details"]["by"] == "tester"
 
-    # повторный сброс на пустых отметках тоже успешен (undo пуст — всё отменено)
+    # Повторный сброс безопасен; отсутствие повторной команды проверяется отдельно.
     assert client.post(f"{API}/incidents/{incident_id}/reset-actions").status_code == 200
 
 
@@ -1582,18 +1596,24 @@ def test_reset_actions_permissions(client, db_session):
     """Права reset-actions (stage-18): свободный инцидент — любой аналитик,
     владение НЕ захватывается; чужой закреплённый — 403; админ — без
     ограничений; закрытый инцидент — 409 (как у операций реагирования)."""
-    from app.models import Incident
+    from app.models import Asset, Incident
 
     seed_rule(db_session)
-    incident_id = client.post(f"{API}/ingest/wazuh", json=make_alert()).json()["incident_id"]
+    db_session.add(Asset(name="test-host", type="server", criticality="high"))
+    db_session.commit()
+    incident_id = client.post(f"{API}/ingest/wazuh", json=make_response_alert()).json()["incident_id"]
 
-    # аналитик берёт инцидент в работу (execute-action закрепляет)
+    assert client.post(
+        f"{API}/playbooks", json={"name": "monitor", "allowed_actions": ["monitor"]},
+    ).status_code in {200, 201}
+
+    # Аналитик готовит подтверждаемый план, и инцидент закрепляется за ним.
     app.dependency_overrides[get_current_user] = lambda: User(
         id=2, username="analyst1", role="analyst"
     )
-    assert client.post(
-        f"{API}/incidents/{incident_id}/execute-action", json={"action": "monitor"}
-    ).status_code == 200
+    prepared = prepare_response(client, incident_id, "monitor")
+    assert prepared.status_code == 200
+    assert submit_response(client, incident_id, prepared.json()["plan"]).status_code == 200
     assert db_session.get(Incident, incident_id).analyst_id == 2
 
     # чужой закреплённый инцидент: другой аналитик → 403
@@ -1612,7 +1632,8 @@ def test_reset_actions_permissions(client, db_session):
     # заполняется (assign=False)
     free_id = client.post(
         f"{API}/ingest/wazuh",
-        json=make_alert(data={"srcip": "192.0.2.99", "dstuser": "free"}),
+        json=make_alert(agent={"id": "098", "name": "other-host"},
+                        data={"srcip": "192.0.2.99", "dstuser": "free"}),
     ).json()["incident_id"]
     app.dependency_overrides[get_current_user] = lambda: User(
         id=3, username="analyst2", role="analyst"
@@ -1663,12 +1684,16 @@ def test_closed_incident_allows_only_reopen(client, db_session, engine, monkeypa
     blocked = client.post(f"{base}/analyze")
     assert blocked.status_code == 409
     assert "закрыт" in blocked.json()["detail"]
-    blocked = client.post(f"{base}/execute-action", json={"action": "monitor"})
+    version = client.get(base).json()["analysis_version"]
+    blocked = client.post(f"{base}/prepare-action",
+                          json={"action": "monitor", "analysis_version": version})
     assert blocked.status_code == 409
     assert "закрыт" in blocked.json()["detail"]
-    blocked = client.post(f"{base}/confirm-action")
-    assert blocked.status_code == 409
-    assert "закрыт" in blocked.json()["detail"]
+    body = {"plan_id": 1, "analysis_version": version, "action": "monitor"}
+    for route in ("execute-action", "confirm-action"):
+        blocked = client.post(f"{base}/{route}", json=body)
+        assert blocked.status_code == 409
+        assert "закрыт" in blocked.json()["detail"]
 
     # из закрытого статуса разрешён только возврат в работу
     assert client.patch(f"{base}/status", json={"status": "new"}).status_code == 409

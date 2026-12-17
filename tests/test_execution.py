@@ -1,23 +1,14 @@
-"""Тесты диспетчера реального исполнения (stage-23, services/execution.py).
-
-Сетевых вызовов нет: Wazuh Manager API подменяется фейком на
-httpx.MockTransport (точка подмены — wazuh_api._create_client, автооткат
-после каждого теста). Проверяются: аутентификация/ре-аутентификация,
-поиск агента по имени актива, доставка AR-команды (block_ip/disable_account/
-isolate_host), отсутствие агента (no_target), недоступность менеджера
-(target_unreachable), отсутствие параметров (missing_parameters),
-passive-действия (monitor/collect_evidence) и откат реакций (undo).
-"""
+"""Tests of frozen scope and manager receipts using only MockTransport."""
 
 from datetime import datetime, timezone
 
 import httpx
 import pytest
-from sqlalchemy import select
 
 import app.services.wazuh_api as wazuh_api
-from app.models import Asset, Event, Incident, Playbook, ResponseAction
-from app.services.execution import execute_real_action, undo_incident_real_actions, undo_real_action
+from app.models import Asset, Event, Incident, Playbook
+from app.services.execution import _send_saved, WAZUH_AR_COMMANDS
+from app.services.response_plans import PlanUnavailable, prepare_route, response_scope
 
 
 class MockWazuhAPI:
@@ -31,7 +22,7 @@ class MockWazuhAPI:
             {"id": "002", "name": "wks-finance-12", "status": "active"},
         ]
         self.ar_status = 200
-        self.ar_responses = []  # ответы на POST /active-response по порядку
+        self.ar_responses = []  # ответы на PUT /active-response по порядку
         self.net_error = False
         self.reject_token_once = False  # 401 на первый запрос с токеном
         self._token_rejected = False
@@ -56,14 +47,20 @@ class MockWazuhAPI:
             self._token_rejected = True
             return httpx.Response(401, json={"error": "invalid token"})
         if request.url.path == "/agents" and request.method == "GET":
-            return httpx.Response(200, json={"data": {"affected_items": self.agents}})
+            agent_id = request.url.params.get("agents_list")
+            items = [item for item in self.agents if agent_id is None or item["id"] == agent_id]
+            return httpx.Response(200, json={
+                "data": {"affected_items": items, "total_affected_items": len(items)},
+                "error": 0,
+            })
         if request.url.path == "/active-response" and request.method == "PUT":
             # формат Wazuh 4.7.4: PUT /active-response?agents_list=<id>,
             # тело {command, arguments} (agents в теле удалены в 4.x API)
             if self.ar_status >= 400:
                 return httpx.Response(self.ar_status, json={"error": "delivery failed"})
             body = self.ar_responses.pop(0) if self.ar_responses else {
-                "data": {"affected_items": [], "total_affected_items": 1},
+                "data": {"affected_items": [request.url.params["agents_list"]],
+                         "total_affected_items": 1, "total_failed_items": 0},
                 "error": 0,
             }
             return httpx.Response(200, json=body)
@@ -86,39 +83,6 @@ def mock_api(monkeypatch):
     yield api
 
 
-def make_incident(db, asset_name="mail-prod-01", with_asset: bool = True,
-                  src_ip="192.168.56.102", user="admin"):
-    """Инцидент с одним событием (параметры действия берутся из событий)."""
-    asset = None
-    if with_asset:
-        asset = Asset(name=asset_name, type="server", criticality="critical")
-        db.add(asset)
-        db.flush()
-    incident = Incident(
-        title="Подбор пароля",
-        description="test",
-        severity="high",
-        asset_id=asset.id if asset else None,
-    )
-    db.add(incident)
-    db.flush()
-    event = Event(
-        timestamp=datetime.now(timezone.utc),
-        source="wazuh",
-        event_type="authentication_failed",
-        user=user,
-        src_ip=src_ip,
-        asset_id=asset.id if asset else None,
-        raw_message="m",
-        raw_data={},
-    )
-    db.add(event)
-    db.flush()
-    incident.events.append(event)
-    db.flush()
-    return incident, asset
-
-
 def add_playbook(db, action="block_ip"):
     playbook = Playbook(
         name=f"pb_{action}",
@@ -132,329 +96,101 @@ def add_playbook(db, action="block_ip"):
     return playbook
 
 
-def ar_calls(api):
-    """Только вызовы PUT /active-response (payload без agents — он в query)."""
-    return [
-        payload
-        for method, path, payload in api.requests
-        if path.startswith("/active-response")
-    ]
+def incident_with_evidence(db):
+    asset = Asset(name="mail-prod-01", type="server")
+    incident = Incident(title="Synthetic", description="Synthetic", severity="critical", asset=asset)
+    event = Event(
+        timestamp=datetime.now(timezone.utc), source="192.0.2.10", event_type="test",
+        src_ip="192.0.2.10", user="operator-example",
+        raw_data={"agent": {"id": "001", "name": asset.name},
+                  "data": {"srcip": "192.0.2.10", "dstuser": "operator-example"}},
+    )
+    incident.events.append(event)
+    db.add(incident)
+    db.flush()
+    return incident
 
 
-def ar_paths(api):
-    """Пути вызовов /active-response (с query — для проверки agents_list)."""
-    return [
-        path
-        for method, path, payload in api.requests
-        if path.startswith("/active-response")
-    ]
+@pytest.mark.parametrize("action, expected", [
+    ("block_ip", "192.0.2.10"),
+    ("disable_account", "operator-example"),
+    ("terminate_vpn", "operator-example"),
+    ("isolate_host", "mail-prod-01"),
+    ("monitor", "incident_id"),
+    ("collect_evidence", "incident_id"),
+])
+def test_action_scope_keeps_protected_asset_recipient_and_target_separate(db, mock_api, action, expected):
+    incident = incident_with_evidence(db)
+    scope = response_scope(incident, action)
+    if expected == "incident_id":
+        expected = str(incident.id)
+    assert scope["target"] == expected
+    assert scope["asset_name"] == "mail-prod-01"
+    assert scope["source_ips"] == ["192.0.2.10"]
+    assert prepare_route(scope)["recipient"]["id"] == "001"
+    assert all(method != "PUT" for method, *_ in mock_api.requests)
 
 
-# ---------------------------------------------------------------------------
-# WazuhClient: аутентификация и поиск агента
-# ---------------------------------------------------------------------------
-def test_client_authenticates_and_sends_bearer(mock_api):
-    with wazuh_api.WazuhClient() as client:
-        agent_id = client.find_agent_id("mail-prod-01")
-    assert agent_id == "001"
-    # первый запрос — аутентификация, второй — /agents с Bearer-токеном
-    assert mock_api.requests[0][:2] == ("POST", "/security/user/authenticate")
-    assert mock_api.requests[1][0] == "GET"
-    assert mock_api.requests[1][1].startswith("/agents")
+def test_user_ambiguity_fails_closed_even_when_event_allocation_matches(db, mock_api):
+    incident = incident_with_evidence(db)
+    incident.events[0].raw_data = {
+        "agent": {"id": "001", "name": incident.asset.name},
+        "data": {"dstuser": "operator-one", "user": "operator-two"},
+    }
+    with pytest.raises(PlanUnavailable):
+        response_scope(incident, "terminate_vpn")
+    assert mock_api.requests == []
 
 
-def test_client_find_agent_unknown_name(mock_api):
-    with wazuh_api.WazuhClient() as client:
-        assert client.find_agent_id("db-primary-01") is None
+def test_preparation_fails_when_manager_inventory_has_duplicate_name(db, mock_api):
+    mock_api.agents.append({"id": "099", "name": "mail-prod-01"})
+    scope = response_scope(incident_with_evidence(db), "block_ip")
+    with pytest.raises(PlanUnavailable):
+        prepare_route(scope)
 
 
-def test_client_reauthenticates_on_401(mock_api):
+def test_registry_read_can_reauthenticate(mock_api):
     mock_api.reject_token_once = True
     with wazuh_api.WazuhClient() as client:
-        agent_id = client.find_agent_id("mail-prod-01")
-    assert agent_id == "001"
-    # аутентификация выполнена дважды: исходная + ре-аутентификация после 401
-    auth_calls = [r for r in mock_api.requests if r[1] == "/security/user/authenticate"]
-    assert len(auth_calls) == 2
+        assert client.find_agent_id("mail-prod-01") == "001"
+    assert [method for method, *_ in mock_api.requests] == ["POST", "GET", "POST", "GET"]
 
 
-def test_client_unreachable(mock_api):
+def test_registry_transport_error_does_not_send(db, mock_api):
     mock_api.net_error = True
-    from app.services.wazuh_api import WazuhUnreachable
-
-    with pytest.raises(WazuhUnreachable):
-        with wazuh_api.WazuhClient() as client:
-            client.find_agent_id("mail-prod-01")
-
-
-# ---------------------------------------------------------------------------
-# Активные действия
-# ---------------------------------------------------------------------------
-def test_execute_real_block_ip_success(db, mock_api):
-    incident, asset = make_incident(db)
-    playbook = add_playbook(db)
-
-    execution = execute_real_action(db, incident, "block_ip", requested_by="soc_lead")
-
-    assert execution["executed"] is True
-    assert execution["mode"] == "real"
-    assert execution["playbook"] == playbook.name
-    assert execution["target"] == "192.168.56.102"
-    # вызов AR: правильная команда, аргументы и агент в query (формат 4.7.4)
-    calls = ar_calls(mock_api)
-    assert len(calls) == 1
-    assert calls[0]["command"] == "!block-ip.sh"
-    assert calls[0]["arguments"] == ["add", "192.168.56.102"]
-    assert "agents_list=001" in ar_paths(mock_api)[0]
-    # данные доставки — в result["targets"]
-    assert execution["targets"][0]["agent_id"] == "001"
-    assert execution["targets"][0]["agent_name"] == "mail-prod-01"
-    # запись ResponseAction с метаданными реального исполнения
-    db.expire_all()
-    action_row = db.scalars(select(ResponseAction)).first()
-    assert action_row is not None
-    metadata = action_row.metadata_json
-    assert metadata["mode"] == "real"
-    assert metadata["target"] == "192.168.56.102"
-    assert metadata["requested_by"] == "soc_lead"
-    assert metadata["wazuh"]["agent_id"] == "001"
-    assert metadata["wazuh"]["command"] == "!block-ip.sh"
-    # аргументы отката сохранены (undo при «Сбросить реакции»)
-    assert metadata["undo_arguments"] == ["delete", "192.168.56.102"]
-
-
-def test_execute_real_no_agent_for_asset(db, mock_api):
-    # актив есть, но wazuh-агента с таким именем в менеджере нет
-    incident, asset = make_incident(db, asset_name="db-primary-01")
-    add_playbook(db)
-
-    execution = execute_real_action(db, incident, "block_ip")
-
-    assert execution["executed"] is False
-    assert execution["reason"] == "no_target"
-    assert ar_calls(mock_api) == []
-    # неудачная попытка не оставляет ResponseAction — отменять нечего
-    assert db.scalars(select(ResponseAction)).first() is None
-
-
-def test_execute_real_no_asset(db, mock_api):
-    incident, _ = make_incident(db, with_asset=False)
-    add_playbook(db)
-
-    execution = execute_real_action(db, incident, "block_ip")
-
-    assert execution["executed"] is False
-    assert execution["reason"] == "no_target"
-    assert ar_calls(mock_api) == []
-
-
-def test_execute_real_manager_unreachable(db, mock_api):
-    incident, asset = make_incident(db)
-    add_playbook(db)
-    mock_api.net_error = True
-
-    execution = execute_real_action(db, incident, "block_ip")
-
-    assert execution["executed"] is False
-    assert execution["reason"] == "target_unreachable"
-    assert "недоступен" in execution["result"]
-    assert db.scalars(select(ResponseAction)).first() is None
-
-
-def test_execute_real_missing_parameters(db, mock_api):
-    incident, asset = make_incident(db, src_ip=None, user=None)
-    add_playbook(db)
-
-    execution = execute_real_action(db, incident, "block_ip")
-
-    assert execution["executed"] is False
-    assert execution["reason"] == "missing_parameters"
-    assert ar_calls(mock_api) == []
-
-
-def test_execute_real_unsupported_action(db, mock_api):
-    incident, asset = make_incident(db)
-
-    execution = execute_real_action(db, incident, "custom_action")
-
-    assert execution["executed"] is False
-    assert execution["reason"] == "unsupported_action"
-    assert ar_calls(mock_api) == []
-
-
-def test_execute_real_disable_account_uses_user_from_events(db, mock_api):
-    incident, asset = make_incident(db, user="svc_helper")
-    add_playbook(db, "disable_account")
-
-    execution = execute_real_action(db, incident, "disable_account")
-
-    assert execution["executed"] is True
-    assert execution["target"] == "svc_helper"
-    assert ar_calls(mock_api)[0]["command"] == "!lock-account.sh"
-    assert ar_calls(mock_api)[0]["arguments"] == ["lock", "svc_helper"]
-
-
-def test_execute_real_isolate_host(db, mock_api):
-    incident, asset = make_incident(db)
-    add_playbook(db, "isolate_host")
-
-    execution = execute_real_action(db, incident, "isolate_host")
-
-    assert execution["executed"] is True
-    # изоляция — на самом агенте, цель (имя актива) в аргументы не передаётся
-    assert execution["target"] == "mail-prod-01"
-    assert ar_calls(mock_api)[0]["command"] == "!isolate-host.sh"
-    assert ar_calls(mock_api)[0]["arguments"] == ["add"]
-
-
-# ---------------------------------------------------------------------------
-# monitor / collect_evidence — физические AR-действия (правка заказчика
-# 2026-11-29): файл мониторинга и бандл доказательств на ВМ актива
-# ---------------------------------------------------------------------------
-def test_execute_real_monitor_file(db, mock_api):
-    incident, asset = make_incident(db)
-    add_playbook(db, "monitor")
-
-    execution = execute_real_action(db, incident, "monitor")
-
-    assert execution["executed"] is True
-    assert execution["mode"] == "real"
-    # цель — номер инцидента: файл мониторинга именуется по нему
-    assert execution["target"] == str(incident.id)
-    assert ar_calls(mock_api)[0]["command"] == "!monitor-incident.sh"
-    assert ar_calls(mock_api)[0]["arguments"] == ["start", str(incident.id)]
-    assert "/var/ossec/siem-monitor/" in execution["result"]
-    assert db.scalars(select(ResponseAction)).first() is not None
-
-
-def test_execute_real_collect_evidence_bundle(db, mock_api):
-    incident, asset = make_incident(db)
-    add_playbook(db, "collect_evidence")
-
-    execution = execute_real_action(db, incident, "collect_evidence")
-
-    assert execution["executed"] is True
-    assert execution["target"] == str(incident.id)
-    assert ar_calls(mock_api)[0]["command"] == "!collect-evidence.sh"
-    assert ar_calls(mock_api)[0]["arguments"] == ["collect", str(incident.id)]
-    # внутренний снимок остаётся дополнением к бандлу на ВМ
-    assert execution["snapshot"]["incident_id"] == incident.id
-    assert len(execution["snapshot"]["events"]) == 1
-    assert "/var/ossec/evidence/" in execution["result"]
-
-
-# ---------------------------------------------------------------------------
-# Откат реакций (undo, stage-23)
-# ---------------------------------------------------------------------------
-def test_undo_real_block_ip(db, mock_api):
-    incident, asset = make_incident(db)
-    add_playbook(db)
-
-    outcome = undo_real_action(db, incident, "block_ip", "192.168.56.102")
-
-    assert outcome["executed"] is True
-    assert ar_calls(mock_api)[0]["command"] == "!block-ip.sh"
-    assert ar_calls(mock_api)[0]["arguments"] == ["delete", "192.168.56.102"]
-
-
-def test_undo_real_disable_account(db, mock_api):
-    incident, asset = make_incident(db)
-    outcome = undo_real_action(db, incident, "disable_account", "svc_helper")
-
-    assert outcome["executed"] is True
-    assert ar_calls(mock_api)[0]["command"] == "!lock-account.sh"
-    assert ar_calls(mock_api)[0]["arguments"] == ["unlock", "svc_helper"]
-
-
-def test_undo_real_monitor_stop(db, mock_api):
-    incident, asset = make_incident(db)
-    outcome = undo_real_action(db, incident, "monitor", str(incident.id))
-
-    assert outcome["executed"] is True
-    assert ar_calls(mock_api)[0]["command"] == "!monitor-incident.sh"
-    assert ar_calls(mock_api)[0]["arguments"] == ["stop", str(incident.id)]
-
-
-def test_undo_real_collect_evidence_seal(db, mock_api):
-    incident, asset = make_incident(db)
-    outcome = undo_real_action(db, incident, "collect_evidence", str(incident.id))
-
-    assert outcome["executed"] is True
-    assert ar_calls(mock_api)[0]["command"] == "!collect-evidence.sh"
-    assert ar_calls(mock_api)[0]["arguments"] == ["seal", str(incident.id)]
-
-
-def test_undo_passive_action_no_call(db, mock_api):
-    """valid_action — единственное по-настоящему пассивное действие:
-    технического исполнения нет, отменять нечего."""
-    incident, _ = make_incident(db)
-
-    outcome = undo_real_action(db, incident, "valid_action", None)
-
-    assert outcome["executed"] is True
-    assert ar_calls(mock_api) == []
-
-
-def test_undo_incident_real_actions_marks_undone(db, mock_api):
-    incident, asset = make_incident(db)
-    add_playbook(db)
-    execute_real_action(db, incident, "block_ip", requested_by="soc_lead")
-
-    results = undo_incident_real_actions(db, incident, requested_by="soc_lead")
-
-    assert len(results) == 1
-    assert results[0]["executed"] is True
-    db.expire_all()
-    action_row = db.scalars(select(ResponseAction)).first()
-    assert action_row.metadata_json["undone_at"] is not None
-    assert action_row.metadata_json["undone_by"] == "soc_lead"
-
-    # повторный сброс: запись уже undone — новых вызовов нет
-    calls_before = len(mock_api.requests)
-    results = undo_incident_real_actions(db, incident, requested_by="soc_lead")
-    assert results == []
-    assert len(mock_api.requests) == calls_before
-
-
-def test_undo_incident_keeps_record_when_manager_down(db, mock_api):
-    """Неудачный откат не помечает запись: реакция остаётся в «Реакциях (ВМ)»,
-    сброс можно повторить (менеджер снова доступен)."""
-    incident, asset = make_incident(db)
-    add_playbook(db)
-    execute_real_action(db, incident, "block_ip")
-
-    mock_api.net_error = True
-    results = undo_incident_real_actions(db, incident, requested_by="soc_lead")
-    assert results[0]["executed"] is False
-    db.expire_all()
-    action_row = db.scalars(select(ResponseAction)).first()
-    assert action_row.metadata_json.get("undone_at") is None
-
-    # менеджер вернулся — откат успешен
-    mock_api.net_error = False
-    results = undo_incident_real_actions(db, incident, requested_by="soc_lead")
-    assert results[0]["executed"] is True
-
-
-def test_execute_real_terminate_vpn(db, mock_api):
-    """terminate_vpn (правка «ломать VPN-сессию»): AR kill по учётной записи
-    (VPN common name) через management-интерфейс OpenVPN."""
-    incident, asset = make_incident(db, user="remote-socop")
-    add_playbook(db, "terminate_vpn")
-
-    execution = execute_real_action(db, incident, "terminate_vpn")
-
-    assert execution["executed"] is True
-    assert execution["target"] == "remote-socop"
-    assert ar_calls(mock_api)[0]["command"] == "!kill-vpn.sh"
-    assert ar_calls(mock_api)[0]["arguments"] == ["kill", "remote-socop"]
-
-
-def test_undo_real_terminate_vpn_is_unsupported_without_contacting_manager(db, mock_api):
-    incident, _ = make_incident(db, user="vpn-test-user")
-
-    outcome = undo_real_action(db, incident, "terminate_vpn", "vpn-test-user")
-
-    assert outcome["executed"] is False
-    assert outcome["reason"] == "rollback_not_supported"
-    assert mock_api.requests == []
+    scope = response_scope(incident_with_evidence(db), "block_ip")
+    with pytest.raises(PlanUnavailable):
+        prepare_route(scope)
+    assert all(method != "PUT" for method, *_ in mock_api.requests)
+
+
+def test_active_transport_is_not_retried_on_401(db, mock_api):
+    route = prepare_route(response_scope(incident_with_evidence(db), "block_ip"))
+    mock_api.ar_status = 401
+    command = WAZUH_AR_COMMANDS["block_ip"][0]
+    outcome = _send_saved(route, command, ["add", "192.0.2.10"])
+    assert outcome["state"] == "delivery_unknown"
+    assert sum(method == "PUT" for method, *_ in mock_api.requests) == 1
+
+
+def test_missing_or_changed_saved_recipient_does_not_fall_back(db, mock_api):
+    route = prepare_route(response_scope(incident_with_evidence(db), "block_ip"))
+    mock_api.agents[0] = {"id": "001", "name": "different-host"}
+    mock_api.agents.append({"id": "099", "name": "mail-prod-01"})
+    outcome = _send_saved(route, WAZUH_AR_COMMANDS["block_ip"][0], ["add", "192.0.2.10"])
+    assert outcome["state"] == "not_started"
+    assert not any(method == "PUT" for method, *_ in mock_api.requests)
+
+
+@pytest.mark.parametrize("items,total,failed,error,accepted", [
+    (["001"], 1, 0, 0, True),
+    ([], 1, 0, 0, False),
+    (["002"], 1, 0, 0, False),
+    (["001"], 1, 1, 2, False),
+    (["001", "002"], 2, 0, 0, False),
+])
+def test_manager_receipt_must_explicitly_match_one_agent(items, total, failed, error, accepted):
+    payload = {"error": error, "data": {
+        "affected_items": items, "total_affected_items": total, "total_failed_items": failed,
+    }}
+    assert wazuh_api.manager_accepted(payload, "001") is accepted

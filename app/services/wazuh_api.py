@@ -1,31 +1,8 @@
-"""Тонкий клиент Wazuh Manager API (stage-23).
-
-Реальные реакции playbook (block_ip / disable_account / isolate_host)
-выполняются через active response API менеджера: POST /active-response
-доставляет команду кастомного AR-скрипта wazuh-агенту на ВМ актива
-(доставка и исполнение — забота менеджера, см. docs/E2E_STAND.md).
-
-Особенности:
-- self-signed сертификат менеджера — verify=False (wazuh_api_verify_tls);
-- JWT-аутентификация POST /security/user/authenticate (basic auth),
-  токен кэшируется в экземпляре, при 401 — одна повторная аутентификация;
-- поиск агента по имени актива: GET /agents?limit=500 и фильтр на клиенте
-  (не полагаемся на серверный параметр agents?name — семантика фильтра
-  меняется между версиями API);
-- реакции verified live (Wazuh 4.7.4): **PUT /active-response?agents_list=<id>**
-  с телом {"command", "arguments"} — НЕ POST с полем agents (405/400);
-  учётка по умолчанию wazuh/wazuh (read-only роль включает active-response:run,
-  проверено; wazuh-wui требует run_as — сложнее без пользы).
-
-Формат аргументов PUT /active-response (Wazuh 4.7.4, verified live):
-  PUT /active-response?agents_list=001  body: {"command": "block-ip",
-  "arguments": ["add", "10.174.0.50"]}
-Аргументы приходят скрипту на агенте как позиционные параметры (порядок
-может искажаться менеджером) — AR-скрипты сканируют все аргументы,
-см. wazuh/ar/*.sh.
-"""
+"""Read the manager inventory and submit existing responses without claiming endpoint execution."""
 
 import logging
+import re
+from hashlib import sha256
 
 import httpx
 
@@ -45,6 +22,31 @@ class WazuhAPIError(Exception):
 
 class WazuhUnreachable(WazuhAPIError):
     """Менеджер недоступен (сеть/таймаут) — HTTP-статуса нет."""
+
+
+def is_agent_id(value: str) -> bool:
+    # Never address the manager itself or pass a wildcard or list.
+    return bool(re.fullmatch(r"[0-9]{1,12}", value)) and int(value) > 0
+
+
+def manager_identity() -> str:
+    """Pin plans to the currently configured manager without exposing its URL."""
+    return sha256(settings.wazuh_api_url.rstrip("/").encode()).hexdigest()
+
+
+def manager_accepted(payload: dict, agent_id: str) -> bool:
+    """Wazuh 4.7 puts the ID in affected_items when it queues the request.
+
+    This is a manager receipt, not acknowledgement from the agent or script.
+    """
+    data = payload.get("data") if isinstance(payload, dict) else None
+    return (
+        isinstance(data, dict) and payload.get("error") == 0
+        and data.get("affected_items") == [agent_id]
+        and data.get("total_affected_items") == 1
+        and data.get("total_failed_items", 0) == 0
+        and not data.get("failed_items")
+    )
 
 
 def _create_client() -> httpx.Client:
@@ -90,7 +92,12 @@ class WazuhClient:
                 f"Аутентификация в Wazuh API не удалась (HTTP {response.status_code})",
                 status_code=response.status_code,
             )
-        token = (response.json().get("data") or {}).get("token")
+        try:
+            payload = response.json()
+            data = payload.get("data") if isinstance(payload, dict) else None
+            token = data.get("token") if isinstance(data, dict) else None
+        except ValueError as exc:
+            raise WazuhAPIError("Некорректный ответ аутентификации") from exc
         if not token:
             raise WazuhAPIError("Wazuh API не вернул токен аутентификации")
         logger.debug("wazuh api: authenticated as %s", settings.wazuh_api_user)
@@ -109,14 +116,17 @@ class WazuhClient:
         except httpx.HTTPError as exc:
             raise WazuhUnreachable(f"Wazuh Manager недоступен: {exc}") from exc
 
-    def _request(self, method: str, path: str, json: dict | None = None, params: dict | None = None) -> dict:
+    def _request(
+        self, method: str, path: str, json: dict | None = None,
+        params: dict | None = None, *, retry_unauthorized: bool = True,
+    ) -> dict:
         """Запрос с ре-аутентификацией: кэшированный токен, при 401 — одна
         повторная аутентификация и повтор запроса; прочие 4xx/5xx —
         WazuhAPIError с телом ответа."""
         if self._token is None:
             self._token = self._authenticate()
         response = self._send(method, path, json, params)
-        if response.status_code == 401:
+        if response.status_code == 401 and retry_unauthorized:
             logger.info("wazuh api: token rejected (401) — re-authenticating")
             self._token = self._authenticate()
             response = self._send(method, path, json, params)
@@ -126,22 +136,56 @@ class WazuhClient:
                 f"{response.text[:300]}",
                 status_code=response.status_code,
             )
-        return response.json()
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise WazuhAPIError("Некорректная квитанция Wazuh Manager") from exc
+        if not isinstance(payload, dict):
+            raise WazuhAPIError("Некорректная квитанция Wazuh Manager")
+        return payload
 
     # ------------------------------------------------------------------
     # Операции
     # ------------------------------------------------------------------
+    def _agents(self, params: dict) -> list[dict]:
+        payload = self._request("GET", "/agents", params=params)
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise WazuhAPIError("Реестр агентов не подтверждён")
+        items, total = data.get("affected_items"), data.get("total_affected_items")
+        if (
+            payload.get("error") != 0 or not isinstance(items, list)
+            or not isinstance(total, int) or len(items) != total
+            or any(not isinstance(item, dict) for item in items)
+        ):
+            raise WazuhAPIError("Получен неполный или некорректный реестр агентов")
+        return items
+
+    @staticmethod
+    def _identity_record(item: dict) -> dict | None:
+        agent_id = str(item.get("id"))
+        name = item.get("name")
+        if not is_agent_id(agent_id) or not isinstance(name, str) or not name:
+            return None
+        return {"id": agent_id, "name": name, "registered_at": item.get("dateAdd")}
+
+    def find_agent(self, name: str) -> dict | None:
+        items = self._agents({"limit": 500})
+        matches = [item for item in items if item.get("name") == name]
+        return self._identity_record(matches[0]) if len(matches) == 1 else None
+
     def find_agent_id(self, name: str) -> str | None:
-        """id wazuh-агента по имени (= имя актива, docs/E2E_STAND.md); None —
-        агент не зарегистрирован/не активен. Сервер возвращает всех агентов
-        (в т.ч. never_connected) — фильтр по статусу здесь не нужен: менеджер
-        сам вернёт ошибку доставки, а реестр должны видеть все агенты."""
-        data = self._request("GET", "/agents", params={"limit": 500})
-        items = (data.get("data") or {}).get("affected_items") or []
-        for item in items:
-            if item.get("name") == name:
-                return str(item.get("id"))
-        return None
+        match = self.find_agent(name)
+        return match["id"] if match else None
+
+    def matches_agent(self, recipient: dict) -> bool:
+        agent_id = recipient.get("id")
+        if not isinstance(agent_id, str) or not is_agent_id(agent_id):
+            return False
+        # Verify the recorded ID; never look up a replacement by name.
+        items = self._agents({"agents_list": agent_id, "limit": 2})
+        matches = [item for item in items if str(item.get("id")) == agent_id]
+        return len(matches) == 1 and self._identity_record(matches[0]) == recipient
 
     def active_response(self, agent_id: str, command: str, arguments: list[str]) -> dict:
         """PUT /active-response?agents_list=<id> (формат Wazuh 4.7.4, verified
@@ -152,5 +196,6 @@ class WazuhClient:
             "arguments": [str(a) for a in arguments],
         }
         return self._request(
-            "PUT", "/active-response", json=payload, params={"agents_list": str(agent_id)}
+            "PUT", "/active-response", json=payload,
+            params={"agents_list": str(agent_id)}, retry_unauthorized=False,
         )

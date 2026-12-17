@@ -25,6 +25,7 @@ from app.services.audit import audit
 from app.services.llm import render_full_prompt
 from app.services.network_zones import resolve_source_zones
 from app.services.notification import notify_analyst
+from app.services.response_plans import lock_incident
 
 
 async def analyze_incident(context: dict) -> dict:
@@ -366,6 +367,12 @@ async def _run_incident_analysis(
         )
         db.commit()
         return {"incident_id": incident.id, "error": f"LLM service unavailable: {exc}"}
+
+    # Serialize saving the new version against claims; do not hold this
+    # lock while waiting for the model.
+    incident = lock_incident(db, incident.id)
+    if incident is None or incident.status == "closed":
+        return {"error": "Incident closed or unavailable"}
 
     if "recommended_action" in recommendation and "action" not in recommendation:
         recommendation["action"] = recommendation["recommended_action"]

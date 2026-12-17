@@ -120,7 +120,10 @@ def test_analyst_forbidden_on_admin_endpoints(client, db_session):
     assert client.post(
         f"{API}/playbooks", json={"name": "p"}, headers=headers
     ).status_code == 403
-    assert client.post(f"{API}/incidents/1/confirm-action", headers=headers).status_code == 403
+    assert client.post(
+        f"{API}/incidents/1/confirm-action", headers=headers,
+        json={"plan_id": 1, "analysis_version": 0, "action": "block_ip"},
+    ).status_code == 403
     # чтение при этом разрешено
     assert client.get(f"{API}/correlation-rules", headers=headers).status_code == 200
 
@@ -493,55 +496,62 @@ def test_execute_action_permissions(client, db_session):
     analyst2_token = login(client, "analyst2", "analyst123").json()["access_token"]
     admin_token = login(client, "soc_lead", "soclead123").json()["access_token"]
 
-    # аналитик запускает опасное действие на критическом активе → отложено (p:102),
-    # инцидент закрепляется за ним (запуск действия = работа с инцидентом)
+    # Подготовка фиксирует конкретный маршрут, но не отправляет команду.
+    base = f"{API}/incidents/1"
     resp = client.post(
-        f"{API}/incidents/1/execute-action",
-        json={"action": "block_ip"},
+        f"{base}/prepare-action",
+        json={"action": "block_ip", "analysis_version": 0},
         headers=auth_header(analyst_token),
     )
     assert resp.status_code == 200
     body = resp.json()
-    assert body["validation"]["requires_confirmation"] is True
-    assert body["validation"]["approved"] is False
-    assert body["execution"]["mode"] == "pending_confirmation"
+    plan = body["plan"]
+    assert plan["requires_confirmation"] is True
     assert body["execution"]["executed"] is False
-    detail = client.get(f"{API}/incidents/1", headers=auth_header(admin_token)).json()
+    detail = client.get(base, headers=auth_header(admin_token)).json()
     assert detail["analyst"]["username"] == "analyst1"
+    assert detail["action_plans"][0]["id"] == plan["id"]
 
-    # чужой аналитик не может запускать действия по чужому инциденту
+    # Чужой аналитик не может готовить повторы или подтверждать действие.
     foreign = client.post(
-        f"{API}/incidents/1/execute-action",
-        json={"action": "block_ip"},
+        f"{base}/prepare-action",
+        json={"action": "block_ip", "analysis_version": 0},
         headers=auth_header(analyst2_token),
     )
     assert foreign.status_code == 403
     assert "закреплён" in foreign.json()["detail"]
+    payload = {"plan_id": plan["id"], "analysis_version": 0, "action": "block_ip"}
+    assert client.post(
+        f"{base}/confirm-action", json=payload, headers=auth_header(analyst_token),
+    ).status_code == 403
 
-    # админ снимает требование подтверждения → команда реально доставляется
-    # в Wazuh (фейк, stage-23), шаги сценария видны в результате
-    resp = client.post(
-        f"{API}/incidents/1/execute-action",
-        json={"action": "block_ip"},
-        headers=auth_header(admin_token),
-    )
+    # Админ может подтвердить только этот план; Wazuh замокан.
+    resp = client.post(f"{base}/confirm-action", json=payload, headers=auth_header(admin_token))
     assert resp.status_code == 200
     body = resp.json()
     assert body["validation"]["approved"] is True
-    assert body["execution"]["executed"] is True  # Wazuh Manager принял команду
-    assert body["execution"]["mode"] == "real"
+    assert body["execution"]["executed"] is False
+    assert body["execution"]["state"] == "manager_accepted"
     assert body["execution"]["playbook_steps"] == [
         {"action": "block_ip", "target": "{{src_ip}}", "tool": "firewall"}
     ]
 
-    # пассивное действие владелец запускает и на критическом активе без подтверждения
+    # Для пассивного действия на критическом активе админ не нужен.
+    prepared = client.post(
+        f"{base}/prepare-action",
+        json={"action": "collect_evidence", "analysis_version": 0},
+        headers=auth_header(analyst_token),
+    )
+    assert prepared.status_code == 200
+    passive = prepared.json()["plan"]
+    assert passive["requires_confirmation"] is False
     resp = client.post(
-        f"{API}/incidents/1/execute-action",
-        json={"action": "collect_evidence"},
+        f"{base}/execute-action",
+        json={"plan_id": passive["id"], "analysis_version": 0, "action": "collect_evidence"},
         headers=auth_header(analyst_token),
     )
     assert resp.status_code == 200
     body = resp.json()
     assert body["validation"]["approved"] is True
-    assert body["execution"]["mode"] == "real"
-    assert body["execution"]["executed"] is True  # пассивное — снимок без Wazuh API
+    assert body["execution"]["executed"] is False
+    assert body["execution"]["state"] == "manager_accepted"

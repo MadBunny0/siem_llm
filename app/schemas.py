@@ -159,8 +159,23 @@ class SourceZoneOut(BaseModel):
     cidr: str | None = None
 
 
+class ResponsePlanOut(BaseModel):
+    id: int
+    action: str
+    analysis_version: int
+    requires_confirmation: bool
+    target: str
+    asset_name: str
+    source_ips: list[str] = Field(default_factory=list)
+    agent_id: str
+    agent_name: str
+
+
 class IncidentDetailOut(IncidentOut):
     """Детальная карточка инцидента: события, история анализов, актив (§3.2)."""
+
+    analysis_version: int = 0
+    action_plans: list[ResponsePlanOut] = Field(default_factory=list)
 
     events: list[EventOut] = []
     analyses: list[AnalysisOut] = []
@@ -191,16 +206,13 @@ class IncidentStatusIn(BaseModel):
     summary: str | None = None
 
 
-class ExecuteActionIn(BaseModel):
-    """Ручной запуск playbook-действия (stage-12; stage-15: владелец или админ).
+class PrepareActionIn(BaseModel):
+    action: str = Field(min_length=1, max_length=100)
+    analysis_version: int = Field(ge=0, strict=True)
 
-    Stage-23: поле mode удалено вместе с режимом симуляции — исполнение
-    всегда реальное, через Wazuh active response API (docs/E2E_STAND.md);
-    DVE (политика уровня, playbook, подтверждение критического актива)
-    проверяется как прежде.
-    """
 
-    action: str = Field(min_length=1)
+class ExecuteActionIn(PrepareActionIn):
+    plan_id: int = Field(gt=0, strict=True)
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +220,10 @@ class ExecuteActionIn(BaseModel):
 # инцидентам (вкладка «Реакции (ВМ)», GET /responses/state)
 # ---------------------------------------------------------------------------
 class ResponsesStateAction(BaseModel):
-    """Одна активная реальная реакция (mode=real, ещё не отменённая)."""
+    """Попытка с раздельными статусами реакции и отката."""
+
+    state: str | None = None
+    rollback_state: str | None = None
 
     action: str
     target: str | None = None  # IP-адрес / учётная запись / имя актива

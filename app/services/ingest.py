@@ -37,13 +37,11 @@ def ingest_alert(db: Session, alert_payload: dict) -> tuple[dict, bool]:
     # 1. Нормализация (§3.3.1)
     normalized = normalize_wazuh(alert_payload)
 
-    # 2. Привязка к защищаемому активу (§3.2, сущность Asset)
-    asset_id = resolve_asset_id(
-        db,
-        src_ip=normalized.get("src_ip"),
-        agent_name=normalized.get("source"),
-    )
-    normalized["asset_id"] = asset_id
+    # 2. Защищаемый актив определяется явным именем агента. Поле source
+    # для событий без имени может содержать IP участника и для привязки не подходит.
+    agent = alert_payload.get("agent")
+    agent_name = agent.get("name") if isinstance(agent, dict) else None
+    normalized["asset_id"] = resolve_asset_id(db, agent_name)
 
     event = Event(
         timestamp=normalized["timestamp"],

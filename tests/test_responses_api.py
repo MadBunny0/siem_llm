@@ -1,29 +1,36 @@
-"""Тесты REST API реального исполнения (stage-23): POST /execute-action с
-mode="real", POST /reset-actions с откатом AR-реакций и GET /responses/state
-(вкладка «Реакции (ВМ)»).
+"""Defensive response workflow through FastAPI; no external calls."""
 
-Сетевых вызовов нет: Wazuh API подменяется фейком на httpx.MockTransport
-(общий с test_execution.py, автооткат); диспетчер execute_real_action
-подменяется для тестов маршрутизации режима (сам диспетчер — test_execution.py).
-"""
+import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from threading import Event as ThreadEvent
 
 import httpx
 import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
 
 import app.services.wazuh_api as wazuh_api
-from app.models import Incident, ResponseAction
+from app.models import Analysis, Asset, Base, Event, Incident, ResponseAction, User
 from app.services.auth import get_current_user
-from app.services.execution import execute_real_action, undo_incident_real_actions
-from tests.test_execution import MockWazuhAPI, add_playbook, make_incident
-from tests.test_routes import API, seed_rule  # общий API-префикс и seed правила корреляции
+from tests.test_execution import MockWazuhAPI, add_playbook
+from tests.test_routes import API
+
+
+@pytest.fixture
+def engine(tmp_path):
+    """Use a file database so a second connection can prove a commit."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'responses.db'}")
+    Base.metadata.create_all(engine)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
 
 
 @pytest.fixture
 def client(client):
-    """Базовый client (conftest) + обход авторизации: фейковый пользователь
-    с ролью admin — как в test_routes.py (реальный JWT-флоу — test_auth.py)."""
     from app.main import app
-    from app.models import User
 
     app.dependency_overrides[get_current_user] = lambda: User(
         id=1, username="tester", role="admin"
@@ -33,219 +40,396 @@ def client(client):
 
 @pytest.fixture(autouse=True)
 def mock_api(monkeypatch):
-    """Wazuh API подменяется во всех тестах модуля (общий фейк с test_execution)."""
     api = MockWazuhAPI()
 
     def create_client():
         return httpx.Client(
-            transport=httpx.MockTransport(api.handler),
-            base_url="https://wazuh-mock:55000",
+            transport=httpx.MockTransport(lambda request: api.handler(request)),
+            base_url="https://wazuh-mock.invalid",
             timeout=5,
         )
 
     monkeypatch.setattr(wazuh_api, "_create_client", create_client)
-    yield api
+    return api
 
 
-# ---------------------------------------------------------------------------
-# POST /execute-action — исполнение всегда реальное (stage-23)
-# ---------------------------------------------------------------------------
-def test_execute_action_mode_real_calls_dispatcher(client, db_session, monkeypatch):
-    seed_rule(db_session)
-    add_playbook(db_session)
-    incident, _ = make_incident(db_session)
-
-    calls = []
-
-    def fake_dispatch(db, incident_obj, action, requested_by=None, playbook=None):
-        calls.append({"action": action, "by": requested_by})
-        return {
-            "executed": True,
-            "mode": "real",
-            "action": action,
-            "result": "Команда block-ip add 192.168.56.102 принята Wazuh Manager",
-            "target": "192.168.56.102",
-            "targets": [{"target": "mail-prod-01", "agent_id": "001", "executed": True}],
-        }
-
-    monkeypatch.setattr("app.api.incident_routes.execute_real_action", fake_dispatch)
-
-    response = client.post(
-        f"{API}/incidents/{incident.id}/execute-action",
-        json={"action": "block_ip"},
+def new_event(asset, src_ip="192.0.2.10", agent_id="001"):
+    return Event(
+        timestamp=datetime.now(timezone.utc),
+        source=asset.name,
+        event_type="authentication_failed",
+        user="synthetic-user",
+        src_ip=src_ip,
+        asset_id=asset.id,
+        raw_data={
+            "agent": {"id": agent_id, "name": asset.name},
+            "data": {"srcip": src_ip, "dstuser": "synthetic-user"},
+        },
     )
+
+
+def seed_incident(db, critical=False, actions=("block_ip",)):
+    for action in actions:
+        add_playbook(db, action)
+    asset = Asset(
+        name="mail-prod-01", type="server",
+        criticality="critical" if critical else "high",
+    )
+    db.add(asset)
+    db.flush()
+    incident = Incident(
+        title="Synthetic incident", description="synthetic",
+        severity="critical" if critical else "high", asset_id=asset.id,
+    )
+    incident.events.append(new_event(asset))
+    db.add(incident)
+    db.commit()
+    return incident.id
+
+
+def version_analysis(db, incident_id, actions="block_ip"):
+    analysis = Analysis(
+        incident_id=incident_id, model="mock", prompt="synthetic",
+        description="synthetic", recommended_action=actions,
+        response_raw={},
+    )
+    db.add(analysis)
+    db.commit()
+    return analysis.id
+
+
+def prepare(client, incident_id, action="block_ip", version=0):
+    return client.post(
+        f"{API}/incidents/{incident_id}/prepare-action",
+        json={"action": action, "analysis_version": version},
+    )
+
+
+def plan_payload(plan, **changes):
+    return {
+        "plan_id": plan["id"], "analysis_version": plan["analysis_version"],
+        "action": plan["action"], **changes,
+    }
+
+
+def put_requests(api):
+    return [
+        (path, body) for method, path, body in api.requests
+        if method == "PUT" and path.startswith("/active-response")
+    ]
+
+
+def legacy_record(db, incident_id, action, metadata):
+    record = ResponseAction(
+        incident_id=incident_id, action_type=action,
+        initiated_by="manual:tester", metadata_json={"mode": "real", **metadata},
+    )
+    db.add(record)
+    db.commit()
+    return record.id
+
+
+def test_confirm_consumes_only_exact_plan_and_ignores_replay(client, db_session, mock_api):
+    incident_id = seed_incident(db_session, critical=True, actions=("block_ip", "terminate_vpn"))
+    version = version_analysis(db_session, incident_id, actions="block_ip, terminate_vpn")
+    prepared = prepare(client, incident_id, version=version)
+    assert prepared.status_code == 200
+    plan = prepared.json()["plan"]
+    assert {key: plan[key] for key in (
+        "action", "analysis_version", "requires_confirmation", "target",
+        "asset_name", "agent_id", "agent_name",
+    )} == {
+        "action": "block_ip", "analysis_version": version, "requires_confirmation": True,
+        "target": "192.0.2.10", "asset_name": "mail-prod-01", "agent_id": "001",
+        "agent_name": "mail-prod-01",
+    }
+    other_plan = prepare(client, incident_id, action="terminate_vpn", version=version).json()["plan"]
+    detail = client.get(f"{API}/incidents/{incident_id}").json()
+    assert detail["analysis_version"] == version
+    assert {row["id"] for row in detail["action_plans"]} == {plan["id"], other_plan["id"]}
+    assert put_requests(mock_api) == []
+
+    base = f"{API}/incidents/{incident_id}"
+    assert client.post(f"{base}/execute-action", json=plan_payload(plan)).status_code == 409
+    assert client.post(
+        f"{base}/confirm-action", json=plan_payload(plan, action="terminate_vpn"),
+    ).status_code == 409
+    assert client.post(
+        f"{base}/confirm-action", json=plan_payload(plan, analysis_version=0),
+    ).status_code == 409
+    assert client.post(f"{base}/confirm-action").status_code == 422
+    assert client.post(f"{base}/execute-action", json={"action": "block_ip"}).status_code == 422
+    assert put_requests(mock_api) == []
+
+    response = client.post(f"{base}/confirm-action", json=plan_payload(plan))
     assert response.status_code == 200
     execution = response.json()["execution"]
-    assert execution["mode"] == "real"
-    assert execution["executed"] is True
-    assert calls and calls[0]["action"] == "block_ip"
-    # отметка ручного запуска — с режимом real и целью реакции (stage-23)
-    db_session.expire_all()
-    incident = db_session.get(Incident, incident.id)
-    assert incident.manual_actions["block_ip"]["mode"] == "real"
-    assert incident.manual_actions["block_ip"]["target"] == "192.168.56.102"
-
-
-def test_execute_action_mode_real_end_to_end_via_mock_api(client, db_session):
-    """Реальный диспетчер + фейковый Wazuh API: команда доставлена, отметка
-    manual_actions содержит цель. Поле mode в запросе больше нет — исполнение
-    всегда реальное (stage-23)."""
-    seed_rule(db_session)
-    add_playbook(db_session)
-    incident, _ = make_incident(db_session)
-
-    response = client.post(
-        f"{API}/incidents/{incident.id}/execute-action",
-        json={"action": "block_ip"},
-    )
-    assert response.status_code == 200
-    execution = response.json()["execution"]
-    assert execution["executed"] is True
-    assert execution["target"] == "192.168.56.102"
-    db_session.expire_all()
-    incident = db_session.get(Incident, incident.id)
-    assert incident.manual_actions["block_ip"]["mode"] == "real"
-    assert incident.manual_actions["block_ip"]["target"] == "192.168.56.102"
-
-
-def test_execute_action_mode_real_failed_not_marked(client, db_session):
-    """Без агента у актива: отметка manual_actions НЕ ставится — кнопка
-    остаётся доступной для повторного запуска."""
-    seed_rule(db_session)
-    add_playbook(db_session)
-    # актив без wazuh-агента (в фейке только mail-prod-01 / wks-finance-12)
-    incident, _ = make_incident(db_session, asset_name="db-primary-01")
-
-    response = client.post(
-        f"{API}/incidents/{incident.id}/execute-action",
-        json={"action": "block_ip"},
-    )
-    assert response.status_code == 200
-    execution = response.json()["execution"]
+    assert execution["state"] == "manager_accepted"
     assert execution["executed"] is False
-    assert execution["reason"] == "no_target"
-    db_session.expire_all()
-    incident = db_session.get(Incident, incident.id)
-    assert not (incident.manual_actions or {}).get("block_ip")
+    assert put_requests(mock_api) == [(
+        "/active-response?agents_list=001",
+        {"command": "!block-ip.sh", "arguments": ["add", "192.0.2.10"]},
+    )]
+
+    assert client.post(f"{base}/confirm-action", json=plan_payload(plan)).status_code == 409
+    assert len(put_requests(mock_api)) == 1
+    assert db_session.scalar(select(ResponseAction)).metadata_json["plan_id"] == plan["id"]
+    detail = client.get(base).json()
+    assert {row["id"] for row in detail["action_plans"]} == {other_plan["id"]}
 
 
-# ---------------------------------------------------------------------------
-# POST /reset-actions — откат реальных реакций (stage-23)
-# ---------------------------------------------------------------------------
+def test_prepared_action_is_stale_after_new_analysis(client, db_session, mock_api):
+    incident_id = seed_incident(db_session, critical=True)
+    old_version = version_analysis(db_session, incident_id)
+    plan = prepare(client, incident_id, version=old_version).json()["plan"]
+    new_version = version_analysis(db_session, incident_id)
+    assert new_version != old_version
+    response = client.post(
+        f"{API}/incidents/{incident_id}/confirm-action", json=plan_payload(plan),
+    )
+    assert response.status_code == 409
+    assert put_requests(mock_api) == []
+    assert db_session.scalars(select(ResponseAction)).all() == []
+    detail = client.get(f"{API}/incidents/{incident_id}").json()
+    assert detail["analysis_version"] == new_version
+    assert not detail["action_plans"]
+
+
+@pytest.mark.parametrize("ambiguity", ["source_targets", "agent_identity"])
+def test_prepare_refuses_ambiguous_evidence(client, db_session, mock_api, ambiguity):
+    incident_id = seed_incident(db_session)
+    incident = db_session.get(Incident, incident_id)
+    if ambiguity == "source_targets":
+        incident.events.append(new_event(incident.asset, src_ip="192.0.2.20"))
+        db_session.commit()
+    else:
+        mock_api.agents.append({"id": "003", "name": "mail-prod-01", "status": "active"})
+
+    response = prepare(client, incident_id)
+    assert response.status_code == 200
+    assert response.json()["plan"] is None
+    assert put_requests(mock_api) == []
+    assert db_session.scalars(select(ResponseAction)).all() == []
+
+
+def test_new_conflicting_evidence_invalidates_saved_scope(client, db_session, mock_api):
+    incident_id = seed_incident(db_session)
+    plan = prepare(client, incident_id).json()["plan"]
+    incident = db_session.get(Incident, incident_id)
+    incident.events.append(new_event(incident.asset, src_ip="192.0.2.20"))
+    db_session.commit()
+
+    response = client.post(
+        f"{API}/incidents/{incident_id}/execute-action", json=plan_payload(plan),
+    )
+    assert response.status_code == 409
+    assert not put_requests(mock_api)
+    assert db_session.scalars(select(ResponseAction)).all() == []
+
+
+def test_recipient_reenrollment_does_not_redirect_or_send(client, db_session, mock_api):
+    incident_id = seed_incident(db_session)
+    plan = prepare(client, incident_id).json()["plan"]
+    old_agent = next(agent for agent in mock_api.agents if agent["id"] == "001")
+    old_agent["name"] = "different-agent"
+    mock_api.agents.append({"id": "003", "name": "mail-prod-01", "status": "active"})
+
+    response = client.post(
+        f"{API}/incidents/{incident_id}/execute-action", json=plan_payload(plan),
+    )
+    assert response.status_code == 200
+    assert response.json()["execution"]["state"] == "not_started"
+    assert response.json()["execution"]["executed"] is False
+    assert not put_requests(mock_api)
+    record = db_session.scalars(select(ResponseAction)).one()
+    assert record.metadata_json["state"] == "not_started"
+    assert record.metadata_json["wazuh"]["agent_id"] == "001"
+
+
+def test_dispatch_attempt_visible_in_separate_session_and_claimed_once(
+    client, db_session, mock_api, engine, monkeypatch,
+):
+    incident_id = seed_incident(db_session, critical=True)
+    version = version_analysis(db_session, incident_id)
+    plan = prepare(client, incident_id, version=version).json()["plan"]
+    endpoint = f"{API}/incidents/{incident_id}/confirm-action"
+    started = ThreadEvent()
+    release = ThreadEvent()
+    handler = mock_api.handler
+
+    def inspect_dispatch(request):
+        if request.method == "PUT":
+            with Session(engine) as observer:
+                attempt = observer.scalars(select(ResponseAction)).one()
+                assert attempt.incident_id == incident_id
+                assert attempt.action_type == "block_ip"
+                assert attempt.metadata_json["state"] == "dispatching"
+                assert attempt.metadata_json["analysis_version"] == version
+                assert attempt.metadata_json["plan_id"] == plan["id"]
+                assert attempt.metadata_json["wazuh"]["agent_id"] == "001"
+                assert attempt.metadata_json["target"] == "192.0.2.10"
+            started.set()
+            assert release.wait(10), "mock delivery timed out"
+        return handler(request)
+
+    monkeypatch.setattr(mock_api, "handler", inspect_dispatch)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(client.post, endpoint, json=plan_payload(plan))
+        try:
+            assert started.wait(5), "no committed attempt before manager PUT"
+            second = pool.submit(client.post, endpoint, json=plan_payload(plan))
+            assert second.result(timeout=5).status_code == 409
+        finally:
+            release.set()
+        result = first.result(timeout=5)
+    assert result.status_code == 200
+    assert result.json()["execution"]["state"] == "manager_accepted"
+    assert len(put_requests(mock_api)) == 1
+    with Session(engine) as observer:
+        assert observer.scalars(select(ResponseAction)).one().metadata_json["state"] == "manager_accepted"
+
+
+def test_http_timeout_after_send_is_unknown_and_cannot_replay(
+    client, db_session, mock_api, monkeypatch,
+):
+    incident_id = seed_incident(db_session)
+    plan = prepare(client, incident_id).json()["plan"]
+    endpoint = f"{API}/incidents/{incident_id}/execute-action"
+    handler = mock_api.handler
+
+    def timeout_after_dispatch(request):
+        response = handler(request)
+        if request.method == "PUT":
+            raise httpx.ReadTimeout("synthetic response lost", request=request)
+        return response
+
+    monkeypatch.setattr(mock_api, "handler", timeout_after_dispatch)
+    first = client.post(endpoint, json=plan_payload(plan))
+    assert first.status_code == 200
+    assert first.json()["execution"]["state"] == "delivery_unknown"
+    assert first.json()["execution"]["executed"] is False
+    assert db_session.scalar(select(ResponseAction)).metadata_json["state"] == "delivery_unknown"
+    assert client.post(endpoint, json=plan_payload(plan)).status_code == 409
+    fresh_plan = prepare(client, incident_id).json()["plan"]
+    assert client.post(endpoint, json=plan_payload(fresh_plan)).status_code == 409
+    assert len(put_requests(mock_api)) == 1
+
+
+def test_wazuh_http_success_for_different_recipient_is_not_receipt(client, db_session, mock_api):
+    incident_id = seed_incident(db_session)
+    plan = prepare(client, incident_id).json()["plan"]
+    mock_api.ar_responses.append({
+        "data": {"affected_items": ["002"], "total_affected_items": 1,
+                 "total_failed_items": 0, "failed_items": []},
+        "error": 0,
+    })
+    response = client.post(
+        f"{API}/incidents/{incident_id}/execute-action", json=plan_payload(plan),
+    )
+    assert response.status_code == 200
+    assert response.json()["execution"]["state"] == "delivery_unknown"
+    assert response.json()["execution"]["executed"] is False
+    assert db_session.scalar(select(ResponseAction)).metadata_json["state"] == "delivery_unknown"
+    assert len(put_requests(mock_api)) == 1
+
+
 @pytest.mark.parametrize("reversible, manager_down", [(False, False), (True, False), (True, True)])
 def test_reset_actions_reports_vpn_rollback_unsupported(
-    client, db_session, mock_api, reversible, manager_down
+    client, db_session, mock_api, reversible, manager_down,
 ):
-    incident, _ = make_incident(db_session, user="vpn-test-user")
-    vpn = ResponseAction(
-        incident_id=incident.id,
-        action_type="terminate_vpn",
-        initiated_by="manual:test",
-        metadata_json={"mode": "real", "target": "vpn-test-user"},
-    )
-    db_session.add(vpn)
+    incident_id = seed_incident(db_session)
+    vpn_id = legacy_record(db_session, incident_id, "terminate_vpn", {
+        "target": "synthetic-user",
+        "wazuh": {"agent_id": "001", "agent_name": "mail-prod-01", "command": "!kill-vpn.sh",
+                  "arguments": ["kill", "synthetic-user"]},
+    })
     if reversible:
-        ip_action = ResponseAction(
-            incident_id=incident.id,
-            action_type="block_ip",
-            initiated_by="manual:test",
-            metadata_json={"mode": "real", "target": "203.0.113.10"},
+        plan = prepare(client, incident_id).json()["plan"]
+        setup_response = client.post(
+            f"{API}/incidents/{incident_id}/execute-action", json=plan_payload(plan),
         )
-        db_session.add(ip_action)
-    db_session.commit()
-    vpn_id = vpn.id
+        assert setup_response.status_code == 200
+        assert setup_response.json()["execution"]["state"] == "manager_accepted"
+    mock_api.requests.clear()
     mock_api.net_error = manager_down
 
-    response = client.post(f"{API}/incidents/{incident.id}/reset-actions")
-
+    response = client.post(f"{API}/incidents/{incident_id}/reset-actions")
     assert response.status_code == 200
     payload = response.json()
     assert payload["reset"] is True
     results = {row["action"]: row for row in payload["undo"]}
     assert results["terminate_vpn"]["executed"] is False
     assert results["terminate_vpn"]["reason"] == "rollback_not_supported"
-    db_session.expire_all()
     assert "undone_at" not in db_session.get(ResponseAction, vpn_id).metadata_json
-    if reversible:
-        assert results["block_ip"]["executed"] is (not manager_down)
-        ar_requests = [r for r in mock_api.requests if r[1].startswith("/active-response")]
-        if manager_down:
-            assert ar_requests == []
-        else:
-            assert len(ar_requests) == 1
-            assert ar_requests[0][2]["command"] == "!block-ip.sh"
-    else:
+    assert len(put_requests(mock_api)) == (1 if reversible and not manager_down else 0)
+    if reversible and not manager_down:
+        assert results["block_ip"]["state"] == "manager_accepted"
+        assert results["block_ip"]["executed"] is False
+    if not reversible:
         assert mock_api.requests == []
 
 
-def test_reset_actions_performs_undo(client, db_session):
-    seed_rule(db_session)
-    add_playbook(db_session)
-    incident, _ = make_incident(db_session)
-    execute_real_action(db_session, incident, "block_ip", requested_by="tester")
+def test_reset_records_manager_ack_for_saved_rollback_without_marking_undone(
+    client, db_session, mock_api, engine, monkeypatch,
+):
+    incident_id = seed_incident(db_session)
+    plan = prepare(client, incident_id).json()["plan"]
+    base = f"{API}/incidents/{incident_id}"
+    response = client.post(f"{base}/execute-action", json=plan_payload(plan))
+    assert response.status_code == 200
+    assert response.json()["execution"]["state"] == "manager_accepted"
+    # New evidence changes the current IP. Reset must keep the original target.
+    incident = db_session.get(Incident, incident_id)
+    incident.events.append(new_event(incident.asset, src_ip="192.0.2.20"))
     db_session.commit()
 
-    response = client.post(f"{API}/incidents/{incident.id}/reset-actions")
+    handler = mock_api.handler
 
+    def inspect_rollback(request):
+        if request.method == "PUT":
+            with Session(engine) as observer:
+                attempt = observer.scalars(select(ResponseAction)).one()
+                assert attempt.metadata_json["rollback"]["state"] == "dispatching"
+                assert "undone_at" not in attempt.metadata_json
+            assert json.loads(request.content)["arguments"] == ["delete", "192.0.2.10"]
+            assert request.url.params["agents_list"] == "001"
+        return handler(request)
+
+    monkeypatch.setattr(mock_api, "handler", inspect_rollback)
+    response = client.post(f"{base}/reset-actions")
     assert response.status_code == 200
-    data = response.json()
-    assert data["reset"] is True
-    assert data["manual_actions"] == {}
-    assert len(data["undo"]) == 1
-    assert data["undo"][0]["action"] == "block_ip"
-    assert data["undo"][0]["executed"] is True
+    undo = response.json()["undo"]
+    assert len(undo) == 1
+    assert undo[0]["state"] == "manager_accepted"
+    assert undo[0]["executed"] is False
     db_session.expire_all()
-    record = db_session.query(ResponseAction).first()
-    assert record.metadata_json["undone_at"] is not None
-    assert record.metadata_json["undone_by"] == "tester"
-    # отметка manual_actions очищена
-    incident = db_session.get(Incident, incident.id)
-    assert incident.manual_actions == {}
+    record = db_session.scalar(select(ResponseAction))
+    assert record.metadata_json["rollback"]["state"] == "manager_accepted"
+    assert response.json()["manual_actions"]["block_ip"]["rollback_state"] == "manager_accepted"
+    assert "undone_at" not in record.metadata_json
+    assert client.post(f"{base}/reset-actions").status_code == 200
+    assert len(put_requests(mock_api)) == 2
+
+    summary = client.get(f"{API}/responses/state")
+    assert summary.status_code == 200
+    item = summary.json()[0]
+    assert item["incident_id"] == incident_id
+    assert item["actions"][0]["target"] == "192.0.2.10"
+    assert item["actions"][0]["state"] == "manager_accepted"
+    assert item["actions"][0]["rollback_state"] == "manager_accepted"
 
 
-def test_reset_actions_without_real_records(client, db_session):
-    """Нет реальных реакций — undo пуст, прежняя семантика сброса сохранена."""
-    incident, _ = make_incident(db_session)
-
-    response = client.post(f"{API}/incidents/{incident.id}/reset-actions")
-
+def test_reset_refuses_to_guess_legacy_missing_recipient(client, db_session, mock_api):
+    incident_id = seed_incident(db_session)
+    record_id = legacy_record(db_session, incident_id, "block_ip", {"target": "192.0.2.10"})
+    response = client.post(f"{API}/incidents/{incident_id}/reset-actions")
     assert response.status_code == 200
-    data = response.json()
-    assert data["undo"] == []
+    assert all(not row["executed"] for row in response.json()["undo"])
+    assert put_requests(mock_api) == []
+    assert "undone_at" not in db_session.get(ResponseAction, record_id).metadata_json
 
 
-# ---------------------------------------------------------------------------
-# GET /responses/state — сводка активных реакций (stage-23)
-# ---------------------------------------------------------------------------
-def test_responses_state_aggregates_active(client, db_session):
-    add_playbook(db_session, "block_ip")
-    add_playbook(db_session, "monitor")
-    incident_a, _ = make_incident(db_session)  # mail-prod-01
-    incident_b, _ = make_incident(db_session, asset_name="wks-finance-12")
-    execute_real_action(db_session, incident_a, "block_ip", requested_by="soc_lead")
-    execute_real_action(db_session, incident_a, "monitor", requested_by="analyst1")
-    # реакция инцидента B отменена («Сбросить реакции») — в сводку не попадает
-    execute_real_action(db_session, incident_b, "block_ip", requested_by="soc_lead")
-    undo_incident_real_actions(db_session, incident_b, requested_by="soc_lead")
-    db_session.commit()
-
-    response = client.get(f"{API}/responses/state")
-
-    assert response.status_code == 200
-    items = response.json()
-    # активная группировка одна: инцидент B полностью отменён
-    assert len(items) == 1
-    assert items[0]["asset"] == "mail-prod-01"
-    assert items[0]["incident_id"] == incident_a.id
-    # действия в порядке исполнения; цель monitor — номер инцидента
-    # (файл мониторинга на ВМ именуется по нему, правка №3 2026-11-29)
-    assert [a["action"] for a in items[0]["actions"]] == ["block_ip", "monitor"]
-    assert items[0]["actions"][0]["target"] == "192.168.56.102"
-    assert items[0]["actions"][0]["by"] == "soc_lead"
-    assert items[0]["actions"][1]["target"] == str(incident_a.id)
-
-
-def test_responses_state_empty(client, db_session):
+def test_responses_state_empty(client):
     response = client.get(f"{API}/responses/state")
     assert response.status_code == 200
     assert response.json() == []
