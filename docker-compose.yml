@@ -144,7 +144,7 @@ services:
       db:
         condition: service_healthy
 
-  # Автотесты бэкенда внутри контейнера — локальный Python не нужен (stage-11):
+  # Быстрые автотесты бэкенда без БД (полный прогон: python scripts/test_postgres.py):
   # docker compose --profile tests build tests
   # docker compose --profile tests run --rm tests
   tests:

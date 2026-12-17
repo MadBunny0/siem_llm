@@ -66,14 +66,10 @@ class InitializationError(RuntimeError):
 
 
 def _lock(conn: Connection) -> None:
-    if conn.dialect.name == "postgresql":
-        # Transaction-scoped lock shared by init and seed operations.
-        conn.execute(text("SELECT pg_advisory_xact_lock(1936287085, 1)"))
-    elif conn.dialect.name == "sqlite":
-        # Explicit BEGIN makes DDL transactional even in sqlite3 legacy mode.
-        conn.exec_driver_sql("BEGIN IMMEDIATE")
-    else:
-        raise InitializationError("Database initialization supports PostgreSQL and SQLite only.")
+    if conn.dialect.name != "postgresql":
+        raise InitializationError("Database initialization requires PostgreSQL.")
+    # Transaction-scoped lock shared by init and seed operations.
+    conn.execute(text("SELECT pg_advisory_xact_lock(1936287085, 1)"))
 
 
 def _record(conn: Connection, key: str) -> None:

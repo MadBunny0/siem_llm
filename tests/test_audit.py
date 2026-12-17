@@ -25,12 +25,14 @@ def test_log_audit_with_event_id(db):
         raw_message="test",
         raw_data={},
     )
-    db.add(event)
+    incident = Incident(title="test", description="test")
+    db.add_all([event, incident])
     db.flush()
     from app.services.audit import audit
-    audit("test_event", {"key": "value"}, db, event_id=event.id, incident_id=1)
+    audit("test_event", {"key": "value"}, db, event_id=event.id, incident_id=incident.id)
     log = db.scalars(select(AuditLog).where(AuditLog.event_id == event.id)).first()
     assert log is not None
+    assert log.incident_id == incident.id
     assert log.details == {"key": "value"}
 
 

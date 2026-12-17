@@ -48,28 +48,19 @@ def test_allowed_actions_collect_evidence_medium():
     result = validate_recommendation("medium", recommendation)
     assert result["approved"] is True
 
-def test_policy_from_db_overrides_defaults():
+def test_policy_from_db_overrides_defaults(db):
     """Политика из БД (validation_policy) переопределяет встроенные дефолты (§3.4, p:103)."""
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
+    from app.models import ValidationPolicy
 
-    from app.models import Base, ValidationPolicy
-    from app.services.validation import validate_recommendation
-
-    engine = create_engine("sqlite:///:memory:")
-    Base.metadata.create_all(engine)
-    session = sessionmaker(bind=engine)()
-    session.add(ValidationPolicy(severity="low", allowed_actions=["monitor"]))
-    session.commit()
+    db.add(ValidationPolicy(severity="low", allowed_actions=["monitor"]))
+    db.commit()
 
     # collect_evidence разрешён по умолчанию, но в БД-политике для low его нет
     result = validate_recommendation(
-        "low", {"recommended_action": "collect_evidence"}, db=session
+        "low", {"recommended_action": "collect_evidence"}, db=db
     )
     assert result["approved"] is False
     assert result["action"] == "monitor"
-    session.close()
-    engine.dispose()
 
 
 def test_policy_fallback_without_db():

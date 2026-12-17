@@ -3,26 +3,14 @@
 import asyncio
 from datetime import timedelta
 
-import pytest
 from fastapi import BackgroundTasks
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import settings
-from app.models import Analysis, AnalysisJob, Base, Event, Incident, IngestReceipt, ResponseAction
+from app.models import Analysis, AnalysisJob, Event, Incident, IngestReceipt, ResponseAction
 from app.services import analysis_jobs
 from tests.test_routes import API, _low_alert, _seed_low_rule, client  # noqa: F401
-
-
-@pytest.fixture
-def engine(tmp_path):
-    """Use distinct SQLite connections to verify jobs commit before work starts."""
-    engine = create_engine(f"sqlite:///{tmp_path / 'analysis-jobs.db'}")
-    Base.metadata.create_all(engine)
-    try:
-        yield engine
-    finally:
-        engine.dispose()
 
 
 def _incident(db):

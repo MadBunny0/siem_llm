@@ -1,4 +1,4 @@
-"""SQL-backed incident feed: test the public FastAPI route with local SQLite."""
+"""SQL-backed incident feed: test the public FastAPI route with disposable PostgreSQL."""
 
 from datetime import datetime, timedelta, timezone
 

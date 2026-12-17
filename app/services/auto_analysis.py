@@ -173,7 +173,7 @@ def _event_recommendations(events) -> list[str]:
 
 def _status_epoch(status: str, updated_at: datetime) -> tuple[str, datetime]:
     if updated_at.tzinfo is None:
-        # SQLite does not round-trip the timezone for this UTC column.
+        # Treat naive timestamps as UTC when supplied by in-memory callers.
         updated_at = updated_at.replace(tzinfo=timezone.utc)
     return status, updated_at.astimezone(timezone.utc)
 

@@ -1,8 +1,8 @@
 """Тесты REST API (app/api/routes.py) через fastapi.testclient.TestClient.
 
-Каждый тест работает с изолированной in-memory SQLite-БД: движок создаётся
-со StaticPool, чтобы все соединения (приложение и тестовая сессия) видели
-одну и ту же базу. Внешние зависимости изолируются:
+Каждый тест использует собственную схему PostgreSQL. Приложение и
+тестовая сессия подключаются к ней через разные сессии SQLAlchemy.
+Внешние зависимости изолируются:
 - settings.auto_analysis=False — ингест не запускает LLM-анализ;
 - Wazuh Manager API подменяется фейком на httpx.MockTransport (общий с
   test_execution.py) — реакции execute-action/confirm-action проходят
@@ -69,13 +69,26 @@ def make_response_alert(**overrides):
 
 
 @pytest.fixture
-def client(client):
-    """Базовый client (conftest) + обход авторизации: фейковый пользователь
-    с ролью admin (реальный флоу JWT тестируется в test_auth.py)."""
+def client(client, db_session):
+    """Mock authentication with an actor that exists for PostgreSQL foreign keys."""
+    actor = User(username="tester", role="admin", password_hash="synthetic")
+    db_session.add(actor)
+    db_session.commit()
+    assert actor.id == 1
     app.dependency_overrides[get_current_user] = lambda: User(
         id=1, username="tester", role="admin"
     )
     yield client
+
+
+@pytest.fixture
+def response_reviewers(db_session):
+    """Persist the analysts referenced by the role/approval tests."""
+    db_session.add_all([
+        User(id=2, username="analyst1", role="analyst", password_hash="synthetic"),
+        User(id=3, username="analyst2", role="analyst", password_hash="synthetic"),
+    ])
+    db_session.commit()
 
 
 @pytest.fixture(autouse=True)
@@ -1522,7 +1535,7 @@ def test_execute_action_records_manual_state(client, db_session):
     assert mark["target"] == "192.0.2.10"  # цель реакции (stage-23)
 
 
-def test_prepare_action_blocked_and_pending_do_not_record(client, db_session, wazuh_mock):
+def test_prepare_action_blocked_and_pending_do_not_record(client, db_session, wazuh_mock, response_reviewers):
     """Заблокированное DVE действие и отложенное до подтверждения
     НЕ сохраняют отметку в manual_actions — она пишется только при
     фактическом исполнении (доставленной AR-команде, stage-23)."""
@@ -1593,7 +1606,7 @@ def test_reset_actions_audits_accepted_rollback(client, db_session):
     assert client.post(f"{API}/incidents/{incident_id}/reset-actions").status_code == 200
 
 
-def test_reset_actions_permissions(client, db_session):
+def test_reset_actions_permissions(client, db_session, response_reviewers):
     """Права reset-actions (stage-18): свободный инцидент — любой аналитик,
     владение НЕ захватывается; чужой закреплённый — 403; админ — без
     ограничений; закрытый инцидент — 409 (как у операций реагирования)."""

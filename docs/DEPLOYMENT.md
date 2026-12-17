@@ -179,47 +179,56 @@ docker compose exec wazuh-manager bash /wazuh-config/setup.sh
 Подробности интеграции — [WAZUH_INTEGRATION.md](WAZUH_INTEGRATION.md); демо-матрица
 атак (hydra/curl/useradd) — [E2E_SCENARIOS.md](E2E_SCENARIOS.md).
 
-## 6. Автотесты — только Docker, локальный Python/Node не нужны
+## 6. Автотесты
 
-**Бэкенд (172 теста, pytest):** тесты запечены в dev-стадию образа (Dockerfile multi-stage:
-`base` — прод, `dev` — прод + тесты):
+SIEM LLM хранит данные только в PostgreSQL. Для запуска приложения и `db-init`
+задайте `DATABASE_URL` с драйвером `postgresql+psycopg`. Встроенной или резервной БД нет.
+Тесты с БД не подключаются по обычному `DATABASE_URL`.
+
+**Бэкенд: быстрый прогон без БД.** В Docker выполняются тесты, которым не нужна
+БД. Остальные pytest явно отмечает как пропущенные. Работающий стенд для этого
+режима не нужен.
 
 ```bash
-docker compose --profile tests build tests      # собрать образ с тестами
-docker compose --profile tests run --rm tests   # прогнать pytest
+docker compose --profile tests build tests
+docker compose --profile tests run --rm tests
 ```
 
-Тесты самодостаточны (SQLite in-memory) — БД/Ollama/Wazuh/запущенный стенд не требуются:
-вызовы Wazuh API подменяются фейком на `httpx.MockTransport`. Повторный прогон после
-правок: та же команда `run` (кэш сборки обновит только слои с изменившимися файлами —
-это секунды).
+**Бэкенд: полный прогон на PostgreSQL.** Запускайте из корня репозитория в Linux,
+WSL или CI. Нужны Python, зависимости проекта, pytest и утилиты PostgreSQL
+(`initdb`, `pg_ctl`, `psql`, `createdb`); предпочтительно PostgreSQL 16.
+Если утилит нет в `PATH`, задайте `SIEM_TEST_PG_BINDIR` с путём к каталогу
+`bin` PostgreSQL.
 
-**Фронтенд (113 тестов, Vitest + React Testing Library):**
+```bash
+python -m pip install -r requirements.txt pytest
+python scripts/test_postgres.py
+# Выборочный прогон: аргументы передаются в pytest
+python scripts/test_postgres.py -q tests/test_init_db.py
+```
+
+Сценарий поднимает свой временный PostgreSQL на `127.0.0.1`, создаёт
+одноразовые базу и роль и останавливает кластер по завершении. Для проверки
+изолированного подключения используются отдельный `SIEM_TEST_POSTGRES_DSN`
+и одноразовый `SIEM_TEST_POSTGRES_ATTESTATION`, который должен совпасть
+с маркером в тестовой БД. Не передавайте тестам DSN рабочего или учебного
+стенда. Для автотестов не нужны настоящие Wazuh или LLM: вызовы к ним в
+сценариях подменяются моками.
+
+**Фронтенд (Vitest + React Testing Library):**
 
 ```bash
 docker compose --profile tests run --rm frontend-tests
 ```
 
-Контейнер Node монтирует `frontend/` (node_modules кэшируется в volume `frontend_node_modules`)
-и гоняет `vitest run`. Покрыты чистые хелперы (`frontend/src/lib/helpers.js`) и логика
-конвейера (`frontend/src/components/PipelineStatus.jsx` — рендер через RTL).
+Контейнер Node монтирует `frontend/`, кэширует `node_modules` в volume
+`frontend_node_modules` и запускает `vitest run`. Для запуска без Docker
+нужен Node 22: `cd frontend && npm ci && npm test`.
 
-**Вариант A — локально (для разработчиков):**
+Сборка фронтенда выполняется при `docker compose up --build` по
+`package-lock.json`. Для отдельной проверки сборки:
+`cd frontend && npm ci && npm run build`.
 
-Виртуальное окружение `.venv` в репо не используется и в git не входит — тесты
-запускаются только в контейнерах (Docker — единственная среда исполнения проекта).
-Локальный прогон возможен при отдельно установленном Python 3.12 / Node 22:
-
-```powershell
-pip install -r requirements.txt pytest
-pytest
-
-cd frontend && npm ci && npm test
-```
-
-Сборка фронтенда (проверка UI) выполняется сама при `docker compose up --build`
-(в образе — `npm ci` по `package-lock.json`, воспроизводимая сборка);
-вручную: `cd frontend && npm ci && npm run build`.
 
 ## 7. Производительность LLM
 

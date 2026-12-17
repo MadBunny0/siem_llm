@@ -2,71 +2,26 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-import os
-import re
 from threading import Barrier
-from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, func, select, text
-from sqlalchemy.engine import make_url
-from sqlalchemy.exc import ArgumentError
+from sqlalchemy import func, select
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.schema import CreateSchema
 
 from app.api import ingest_routes
 from app.config import settings
 from app.db import get_db
 from app.main import app
-from app.models import Base, Event, IngestReceipt
+from app.models import Event, IngestReceipt
 
 PATH = "/api/v1/ingest/wazuh"
-DSN_ENV = "SIEM_INGRESS_PG_DSN"
-MIN_PORT = 1024
+
 
 
 @pytest.fixture
-def isolated_postgres(monkeypatch):
-    raw = os.getenv(DSN_ENV)
-    if not raw:
-        pytest.skip(f"Set {DSN_ENV} explicitly for the disposable PostgreSQL lab")
-    try:
-        url = make_url(raw)
-    except (ArgumentError, TypeError, ValueError):
-        pytest.fail("Invalid PostgreSQL lab DSN")
-    if (
-        url.drivername != "postgresql+psycopg" or url.host != "127.0.0.1"
-        or not url.port or url.port <= MIN_PORT or url.username != "siem_lab"
-        or not re.fullmatch(r"siem_ingress_test(?:_[a-f0-9]{8,32})?", url.database or "")
-        or url.query or url.password is not None
-    ):
-        pytest.fail("Refusing to touch anything except the explicit disposable IPv4 loopback PostgreSQL lab")
-    schema = f"siem_ingress_test_{uuid4().hex}"
-    admin = create_engine(url, connect_args={"connect_timeout": 3})
-    try:
-        with admin.begin() as conn:
-            database, user, address, public_relations = conn.execute(text("""
-                SELECT current_database(), current_user, host(inet_server_addr()),
-                    (SELECT count(*) FROM pg_catalog.pg_class c
-                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                     WHERE n.nspname = 'public')
-            """)).one()
-            if (database, user, address, public_relations) != (url.database, url.username, url.host, 0):
-                pytest.fail("The database must be a fresh synthetic loopback PostgreSQL lab")
-            conn.execute(CreateSchema(schema))
-    finally:
-        admin.dispose()
-
-    # Each test creates a brand-new schema in the disposable database. Do not
-    # truncate or drop any existing objects, even if a test is run twice.
-    engine = create_engine(
-        url, connect_args={
-            "options": f"-csearch_path={schema} -cstatement_timeout=10000",
-            "connect_timeout": 3,
-        },
-    )
-    Base.metadata.create_all(engine)
+def isolated_postgres(engine, monkeypatch):
+    """Reuse the attested fresh schema, including for overlapping requests."""
     session_factory = sessionmaker(bind=engine, autoflush=False)
 
     def forbidden_background(*args, **kwargs):
@@ -88,10 +43,7 @@ def isolated_postgres(monkeypatch):
     monkeypatch.setattr("app.main.analysis_worker", disable_lifespan_worker)
     monkeypatch.setattr(ingest_routes, "process_job", forbidden_background)
     monkeypatch.setitem(app.dependency_overrides, get_db, fake_get_db)
-    try:
-        yield connection
-    finally:
-        engine.dispose()
+    yield connection
 
 
 def _alert():
@@ -170,13 +122,3 @@ def test_postgresql_parallel_receipts_allow_one_event(isolated_postgres, monkeyp
     assert sum(bool(result.get("duplicate")) for result in (a, b)) == 1
     assert a["event_id"] == b["event_id"] > 0
     assert _rows(isolated_postgres) == (1, 1)
-
-def test_sqlite_first_intake_then_replay_is_still_supported(client, db_session):
-    first = client.post(PATH, json=_alert())
-    repeat = client.post(PATH, json=_alert())
-    assert first.status_code == repeat.status_code == 200
-    assert first.json()["event_id"] > 0
-    assert "duplicate" not in first.json()
-    assert repeat.json() == {**first.json(), "duplicate": True}
-    assert db_session.scalar(select(func.count()).select_from(Event)) == 1
-    assert db_session.scalar(select(func.count()).select_from(IngestReceipt)) == 1

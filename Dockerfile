@@ -6,8 +6,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
-# Dev-стадия: прод + автотесты — docker compose --profile tests run --rm tests
-# (см. DEPLOYMENT.md, раздел «Автотесты»); локальный Python не требуется.
+# Dev-стадия: быстрые автотесты без БД. Полный прогон на временном
+# PostgreSQL: python scripts/test_postgres.py (см. docs/DEPLOYMENT.md).
 FROM base AS dev
 COPY pytest.ini ./
 COPY tests ./tests

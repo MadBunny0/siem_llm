@@ -27,10 +27,8 @@ def responses_state(
         select(ResponseAction)
         .options(joinedload(ResponseAction.incident).joinedload(Incident.asset))
         .where(
-            # отсутствие ключа/NULL-метадата → NULL → строка отсекается;
-            # семантика прежнего питоновского фильтра сохранена. as_string()
-            # обязателен: сырой JSON-путь SQLite оборачивает в JSON_QUOTE,
-            # и IS NULL по отсутствующему ключу не срабатывает
+            # Extract JSON scalars as text: a missing mode excludes the row,
+            # while a missing/null rollback marker still permits it.
             ResponseAction.metadata_json["mode"].as_string() == "real",
             ResponseAction.metadata_json["undone_at"].as_string().is_(None),
         )

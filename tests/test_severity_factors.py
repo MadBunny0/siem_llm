@@ -252,7 +252,12 @@ def test_update_branch_refreshes_severity_factors(client, db_session):
     seed_rule(db_session)
 
     incident_id = client.post(f"{API}/ingest/wazuh", json=make_alert()).json()["incident_id"]
-    client.post(f"{API}/ingest/wazuh", json=make_alert())
+    # A different timestamp makes this a second event, not an ingress replay.
+    second = client.post(
+        f"{API}/ingest/wazuh", json=make_alert(timestamp="2026-01-01T10:01:00Z"),
+    )
+    assert second.status_code == 200
+    assert second.json()["incident_id"] == incident_id
     factors = client.get(f"{API}/incidents/{incident_id}").json()["severity_factors"]
 
     assert factors["risk"]["series_bonus"] == 5  # 2 события → бонус серии

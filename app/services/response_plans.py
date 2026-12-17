@@ -2,7 +2,7 @@
 
 from ipaddress import ip_address
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Analysis, Incident, ResponsePlan
@@ -16,16 +16,13 @@ class PlanUnavailable(Exception):
 def lock_incident(db: Session, incident_id: int) -> Incident | None:
     """Serialize plan claims and new analysis versions on the same row.
 
-    A no-op write works with both PostgreSQL (row lock) and SQLite (writer
-    lock). Refresh the scope after acquiring it, not from an earlier read.
+    Use FOR NO KEY UPDATE: serialize claims without a dummy write and
+    without blocking foreign-key checks that only need KEY SHARE.
     """
-    db.execute(
-        update(Incident)
-        .where(Incident.id == incident_id)
-        .values(updated_at=Incident.updated_at)
-        .execution_options(synchronize_session=False)
+    incident = db.get(
+        Incident, incident_id, populate_existing=True,
+        with_for_update={"key_share": True},
     )
-    incident = db.get(Incident, incident_id, populate_existing=True)
     if incident is not None:
         db.expire(incident, ["asset", "events"])
     return incident

@@ -46,7 +46,7 @@ siem_llm/
 │   └── models.py, schemas.py, config.py, db.py, init_db.py, main.py
 ├── frontend/             # React-дашборд: src/App.jsx (логика UI), src/api.js, src/constants.js,
 │                         # src/components/* (вкладки, логин), src/hooks, src/lib — хелперы
-├── tests/                # pytest-тесты бэкенда (172, запускаются в контейнере; общие фикстуры — conftest.py)
+├── tests/                # pytest-тесты бэкенда (общие фикстуры — conftest.py)
 ├── docs/                 # DEPLOYMENT, WAZUH_INTEGRATION, DOCUMENTATION, CRITICALITY_MATRIX, E2E_STAND, E2E_SCENARIOS, E2E_VM_SETUP
 ├── analysis/             # Рабочие материалы: gap-анализ, реестр отклонений, контекст
 ├── wazuh/                # Интеграция с Wazuh (integrator, setup, правила/декодеры, AR-скрипты реакций)
@@ -55,8 +55,9 @@ siem_llm/
 └── requirements.txt, pytest.ini, .env.example, .gitattributes
 ```
 
-Тесты: 172 backend (pytest) + 113 frontend (Vitest + RTL) — запускаются в контейнере,
-инструкции в [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), раздел 6.
+Быстрые тесты бэкенда без БД (pytest) и тесты фронтенда (Vitest + RTL) запускаются в Docker.
+Полный прогон бэкенда использует отдельный временный PostgreSQL.
+Инструкции в [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), раздел 6.
 
 ---
 
@@ -116,10 +117,10 @@ curl -X POST http://localhost:8000/api/v1/incidents/1/analyze
 
 ## Среда исполнения
 
-Проект запускается и тестируется только через Docker (`docker compose up --build`,
-тесты — `docker compose --profile tests run --rm tests` и `frontend-tests`,
-см. `docs/DEPLOYMENT.md`). Виртуальное окружение Python (`.venv`) в репо не
-используется и в git не входит.
+Стенд запускается через Docker (`docker compose up --build`). Для быстрого прогона
+бэкенда без БД используйте `docker compose --profile tests run --rm tests`, для фронтенда —
+`docker compose --profile tests run --rm frontend-tests`. Полный прогон бэкенда:
+`python scripts/test_postgres.py` (Linux или WSL, см. `docs/DEPLOYMENT.md`).
 
 ## Реакции — только реальные (stage-23)
 

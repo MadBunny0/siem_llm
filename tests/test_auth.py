@@ -400,7 +400,7 @@ def test_playbook_description_in_results(client, db_session, engine, monkeypatch
     from sqlalchemy.orm import sessionmaker
 
     # фоновый анализ (stage-18) пишет через app.db.SessionLocal — направляем
-    # его в тестовую БД, иначе результат не попадёт в изолированную SQLite
+    # его в тестовую БД, иначе результат не попадёт в изолированную тестовую схему PostgreSQL
     monkeypatch.setattr("app.db.SessionLocal", sessionmaker(bind=engine))
     from app.models import CorrelationRule, Playbook
 

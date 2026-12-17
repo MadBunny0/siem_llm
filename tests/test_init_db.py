@@ -1,22 +1,30 @@
-"""Schema/seed contracts against a disposable, in-memory database."""
+"""Schema/seed contracts against a verified disposable PostgreSQL schema."""
 
 from secrets import token_urlsafe
 
 import pytest
-from sqlalchemy import Column, Integer, Table, create_engine, func, inspect, select, text
+from sqlalchemy import Column, Integer, Table, func, inspect, select, text
 from sqlalchemy.orm import Session
 
 from app import init_db, models
 from app.services.security import verify_password
 
 
+def _private_schema(bind):
+    with bind.connect() as conn:
+        namespace, search_path = conn.execute(text(
+            "SELECT current_schema(), current_schemas(false)"
+        )).one()
+    assert namespace and namespace != "public"
+    assert tuple(search_path) == (namespace,)
+    return namespace
+
+
 @pytest.fixture
-def bind():
-    engine = create_engine("sqlite:///:memory:")
-    try:
-        yield engine
-    finally:
-        engine.dispose()
+def bind(pg_empty_engine):
+    assert pg_empty_engine.dialect.name == "postgresql"
+    assert inspect(pg_empty_engine).get_table_names(schema=_private_schema(pg_empty_engine)) == []
+    return pg_empty_engine
 
 
 @pytest.fixture
@@ -34,7 +42,7 @@ def _rows(session, model):
 def test_fresh_init_requires_explicit_admin_and_leaves_no_demos(bind, admin_env):
     with pytest.raises(init_db.InitializationError, match="SIEM_BOOTSTRAP_ADMIN_USERNAME"):
         init_db.initialize_database(bind, {})
-    assert inspect(bind).get_table_names() == []
+    assert inspect(bind).get_table_names(schema=_private_schema(bind)) == []
 
     init_db.initialize_database(bind, admin_env)
     init_db.initialize_database(bind, {})
@@ -96,8 +104,14 @@ def test_legacy_additive_upgrade_does_not_seed_or_rewrite(bind, admin_env):
     init_db.initialize_database(bind, admin_env)
     init_db.initialize_database(bind, {})
 
-    names = {column["name"] for column in inspect(bind).get_columns("correlation_rules")}
+    namespace = _private_schema(bind)
+    schema = inspect(bind)
+    names = {column["name"] for column in schema.get_columns("correlation_rules", schema=namespace)}
     assert {"min_events", "mitre_tactic", "mitre_technique", "escalated_by_vendor"} <= names
+    event_indexes = {index["name"]: index["column_names"] for index in schema.get_indexes(
+        "events", schema=namespace,
+    )}
+    assert event_indexes["ix_events_user"] == ["user"]
     with bind.connect() as conn:
         assert conn.execute(text("SELECT name, priority, min_events FROM correlation_rules")).one() == (
             "custom rule", 42, 1
@@ -108,6 +122,7 @@ def test_legacy_additive_upgrade_does_not_seed_or_rewrite(bind, admin_env):
         assert session.scalar(select(models.ValidationPolicy)).allowed_actions == ["monitor"]
         assert _rows(session, models.ValidationPolicy) == 1
         assert _rows(session, models.User) == 1
+        assert session.scalar(select(models.User)).role == "analyst"
         assert _rows(session, models.Playbook) == 0
         assert _rows(session, models.Asset) == 0
 
@@ -116,12 +131,16 @@ def test_interrupted_first_boot_rolls_back_and_can_retry(bind, admin_env, monkey
     with monkeypatch.context() as patch:
         def interrupted(conn, credentials):
             init_db._record(conn, "synthetic_interruption")
+            conn.execute(models.User.__table__.insert().values(
+                username="interrupted-user", password_hash="unusable-synthetic-placeholder",
+                role="analyst",
+            ))
             raise RuntimeError("interrupted")
 
         patch.setattr(init_db, "_bootstrap_fresh", interrupted)
         with pytest.raises(RuntimeError, match="interrupted"):
             init_db.initialize_database(bind, admin_env)
-    assert inspect(bind).get_table_names() == []
+    assert inspect(bind).get_table_names(schema=_private_schema(bind)) == []
     init_db.initialize_database(bind, admin_env)
     with Session(bind) as session:
         assert _rows(session, models.User) == 1
@@ -172,11 +191,11 @@ def test_demo_username_collision_rolls_back_catalog(bind, admin_env):
 def test_feature_revision_is_only_recorded_when_its_tables_exist(bind, admin_env, revision, names):
     init_db.initialize_database(bind, admin_env)
     schema = inspect(bind)
-    present = all(schema.has_table(name) for name in names)
+    namespace = _private_schema(bind)
+    present = all(schema.has_table(name, schema=namespace) for name in names)
     assert present == all(name in init_db.Base.metadata.tables for name in names)
     with bind.connect() as conn:
         assert (revision in init_db._history(conn)) == present
-
 
 
 def test_feature_tables_are_added_on_upgrade_after_first_boot(bind, admin_env, monkeypatch):
@@ -185,11 +204,12 @@ def test_feature_tables_are_added_on_upgrade_after_first_boot(bind, admin_env, m
     revision = "999_synthetic_pending_feature"
     monkeypatch.setattr(init_db, "_FEATURE_REVISIONS", init_db._FEATURE_REVISIONS + ((revision, names),))
     init_db.initialize_database(bind, admin_env)
-    assert all(not inspect(bind).has_table(name) for name in names)
+    namespace = _private_schema(bind)
+    assert all(not inspect(bind).has_table(name, schema=namespace) for name in names)
     tables = [Table(name, metadata, Column("id", Integer, primary_key=True)) for name in names]
     try:
         init_db.initialize_database(bind, {})
-        assert all(inspect(bind).has_table(name) for name in names)
+        assert all(inspect(bind).has_table(name, schema=namespace) for name in names)
         with bind.connect() as conn:
             assert revision in init_db._history(conn)
     finally:

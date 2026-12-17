@@ -7,31 +7,22 @@ from threading import Event as ThreadEvent
 
 import httpx
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 import app.services.wazuh_api as wazuh_api
-from app.models import Analysis, Asset, Base, Event, Incident, ResponseAction, User
+from app.models import Analysis, Asset, Event, Incident, ResponseAction, User
 from app.services.auth import get_current_user
 from tests.test_execution import MockWazuhAPI, add_playbook
 from tests.test_routes import API
 
 
 @pytest.fixture
-def engine(tmp_path):
-    """Use a file database so a second connection can prove a commit."""
-    engine = create_engine(f"sqlite:///{tmp_path / 'responses.db'}")
-    Base.metadata.create_all(engine)
-    try:
-        yield engine
-    finally:
-        engine.dispose()
-
-
-@pytest.fixture
-def client(client):
+def client(client, db_session):
     from app.main import app
 
+    db_session.add(User(id=1, username="tester", role="admin", password_hash="synthetic"))
+    db_session.commit()
     app.dependency_overrides[get_current_user] = lambda: User(
         id=1, username="tester", role="admin"
     )

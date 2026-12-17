@@ -75,12 +75,13 @@ def _incident_feed_predicates(
     term = (search or "").strip()
     if term:
         def contains(column):
-            # SQLite LOWER handles ASCII only. Normalize the Cyrillic
-            # characters present in the search term on either supported DB.
-            folded = func.lower(column)
-            for letter in sorted(set(term.lower())):
-                if ("а" <= letter <= "я") or letter == "ё":
-                    folded = func.replace(folded, letter.upper(), letter)
+            # C collation may leave Cyrillic uppercase after LOWER; explicit
+            # folding keeps Russian case-insensitive even on such databases.
+            folded = func.translate(
+                func.lower(column),
+                "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ",
+                "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+            )
             return folded.contains(term.lower(), autoescape=True)
 
         # Параметр передаётся связанной SQLAlchemy переменной. % и _
