@@ -797,9 +797,8 @@ def _seed_low_rule(db_session):
     )
 
 
-def test_auto_analysis_closes_low_incident(client, db_session, engine, monkeypatch):
-    """Автообработка low (stage-17/18): автоанализ → автозакрытие — статус
-    closed, пометка auto_closed в последнем Analysis, аудит и уведомление."""
+def test_auto_analysis_fp_preserves_low_incident_for_operator(client, db_session, engine, monkeypatch):
+    """A False Positive from the model is not independent authorization."""
     from sqlalchemy.orm import sessionmaker
 
     from app.models import Analysis
@@ -828,22 +827,18 @@ def test_auto_analysis_closes_low_incident(client, db_session, engine, monkeypat
 
     incident_id = data["incident_id"]
     detail = client.get(f"{API}/incidents/{incident_id}").json()
-    assert detail["status"] == "closed"
-
-    # пометка auto_closed — в ПОСЛЕДНЕМ Analysis (переприсвоение JSON-колонки)
-    analyses = db_session.query(Analysis).filter_by(incident_id=incident_id).all()
-    assert len(analyses) == 1
-    assert analyses[0].response_raw["auto_closed"] is True
-
-    # аудит автозакрытия
+    assert detail["status"] == "in_progress"
+    analysis = db_session.query(Analysis).filter_by(incident_id=incident_id).one()
+    assert "auto_closed" not in analysis.response_raw
+    decision = analysis.response_raw["auto_decision"]
+    assert decision["reason"] == "independent_authorization_missing"
     logs = client.get(f"{API}/audit-logs").json()
-    entry = next(a for a in logs if a["event_type"] == "incident_auto_closed")
-    assert entry["incident_id"] == incident_id
-    assert entry["details"]["initiated_by"] == "auto_close"
-    assert entry["details"]["severity"] == "low"
+    assert not any(log["event_type"] == "incident_auto_closed" and log["incident_id"] == incident_id
+                   for log in logs)
+    skipped = next(log for log in logs if log["event_type"] == "incident_auto_close_skipped"
+                   and log["incident_id"] == incident_id)
+    assert skipped["details"]["explanation"] == decision["detail"]
 
-    # Без настроенного транспорта в истории не появляются фиктивные отправки.
-    assert client.get(f"{API}/notifications").json() == []
 
 
 def test_auto_analysis_escalates_low_on_tp(client, db_session, engine, monkeypatch):

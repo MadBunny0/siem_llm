@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 
+from httpx import HTTPStatusError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -9,7 +10,7 @@ from app.api.common import _not_executed, _validate_with_playbook
 from app.config import settings
 from app.models import Analysis, Incident
 from app.services.audit import audit
-from app.services.llm import analyze_incident, render_full_prompt
+from app.services.llm import LLMResponseValidationError, analyze_incident, render_full_prompt
 from app.services.network_zones import resolve_source_zones
 from app.services.response_plans import lock_incident
 
@@ -32,10 +33,7 @@ def auto_analysis_levels() -> set[str]:
 
 
 def auto_close_levels() -> set[str]:
-    """Уровни, закрываемые автоматически после успешного автоанализа
-    (AUTO_CLOSE_LEVELS, stage-17 — «фильтр автоматического закрытия»).
-
-    Пустая строка/настройка → пустое множество: автозакрытие выключено.
+    """Устаревшая настройка для диагностического API; сама не разрешает автозакрытие.
     """
     return _levels(settings.auto_close_levels or "")
 
@@ -43,7 +41,7 @@ def auto_close_levels() -> set[str]:
 def _automatic_decision(
     db: Session, incident: Incident, analysis: Analysis, recommendation: dict, results: list[dict],
 ) -> None:
-    """Apply a verdict while the caller owns the locked incident transaction."""
+    """Escalate explicit TP when needed; never close from the model alone."""
 
     def record_decision(state: str, reason: str, detail: str, **extra) -> dict:
         decision = {"state": state, "reason": reason, "detail": detail, **extra}
@@ -72,12 +70,10 @@ def _automatic_decision(
                             "Вердикт автоанализа True Positive. Нужна проверка оператора.", verdict=verdict)
         return
 
-    if incident.severity not in auto_close_levels():
-        return
-
     def skip(reason: str, detail: str | None, explanation: str) -> None:
         record_decision("kept_open", reason, explanation, verdict=verdict)
-        audit("incident_auto_close_skipped", {"reason": reason, "detail": detail, "verdict": verdict},
+        audit("incident_auto_close_skipped", {"reason": reason, "detail": detail, "verdict": verdict,
+                                              "explanation": explanation},
               db=db, incident_id=incident.id)
 
     if incident.analyst_id is not None:
@@ -90,24 +86,15 @@ def _automatic_decision(
                  "Действие ждёт подтверждения. Инцидент оставлен в работе.")
             return
 
-    valid_action = (
-        len(results) == 1 and results[0]["action"] == "valid_action"
-        and results[0]["validation"].get("approved") is True
-        and results[0]["validation"].get("action") == "valid_action"
-    )
-    if verdict != "False Positive" and not valid_action:
+    # A model verdict and a policy-approved recommendation do not establish
+    # authorized activity. No independent authority is available for closure.
+    # Telemetry flags, zones, categories and roles are not such evidence.
+    if verdict == "False Positive" or any(row["action"] == "valid_action" for row in results):
+        skip("independent_authorization_missing", None,
+             "Вердикт модели или рекомендация о допустимой активности не подтверждены "
+             "независимым источником. Решение оставлено оператору.")
+    else:
         skip("verdict_unresolved", None, "Вердикт неокончательный: решение оставлено оператору.")
-        return
-
-    reason = "llm_verdict_fp" if verdict == "False Positive" else "validated_valid_action"
-    detail = ("Автоанализ явно признал срабатывание ложным." if reason == "llm_verdict_fp"
-              else "Политика разрешает единственную рекомендацию о допустимой активности.")
-    decision = record_decision("closed", reason, detail, verdict=verdict)
-    analysis.response_raw = {**analysis.response_raw, "auto_closed": True}
-    incident.status = "closed"
-    audit("incident_auto_closed",
-          {**decision, "initiated_by": "auto_close", "severity": incident.severity,
-           "risk_score": incident.risk_score}, db=db, incident_id=incident.id)
 
 
 # Ограничение объёма ECS-контекста: маленькой локальной модели (qwen2.5:3b)
@@ -281,10 +268,22 @@ async def _run_incident_analysis(
 
     try:
         recommendation = await analyze_incident(context)
-    except Exception as exc:
-        audit("llm_analysis_failed", {"incident_id": incident_id, "error": str(exc)},
+    except LLMResponseValidationError:
+        audit("llm_analysis_failed",
+              {"incident_id": incident_id, "reason": "invalid_model_response",
+               "error": "Ответ модели не соответствует обязательной структуре."},
               db=db, incident_id=incident_id)
-        return {"incident_id": incident_id, "error": f"LLM service unavailable: {exc}"}
+        return {"incident_id": incident_id, "error_code": "invalid_model_response",
+                "error": "Некорректная структура ответа модели. Результат не применён."}
+    except Exception as exc:
+        # Keep safe diagnostics, not the response body, headers, URL or exception text.
+        failure = {"incident_id": incident_id, "reason": "model_provider_error",
+                   "error": "Не удалось получить ответ от сервиса модели."}
+        if isinstance(exc, HTTPStatusError):
+            failure["http_status"] = exc.response.status_code
+        audit("llm_analysis_failed", failure, db=db, incident_id=incident_id)
+        return {"incident_id": incident_id, "error_code": "model_provider_error",
+                "error": "Не удалось получить ответ от сервиса модели."}
 
     # Coordinate with the operator PATCH and other analysis workers. A stale
     # recommendation must neither reset status nor become the current plan.

@@ -621,8 +621,8 @@ describe('правка №3: valid_action — разрешённая актив�
     expect(canRunAction(approvedValidAction, { isAdmin: false, username: 'soc_lead' })).toBe(false);
   });
 
-  it('resultExecutionBadge — «К ЗАКРЫТИЮ» вместо «ОЖИДАЕТ ЗАПУСКА»', () => {
-    expect(resultExecutionBadge(approvedValidAction).text).toBe('К ЗАКРЫТИЮ');
+  it('resultExecutionBadge — «НА ПРОВЕРКУ» вместо «ОЖИДАЕТ ЗАПУСКА»', () => {
+    expect(resultExecutionBadge(approvedValidAction).text).toBe('НА ПРОВЕРКУ');
   });
 
   it('resultsAwaitManualRun — valid_action не считается ожидающим запуска', () => {

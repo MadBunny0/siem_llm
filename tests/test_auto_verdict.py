@@ -32,12 +32,14 @@ def auto_analysis(client, engine, monkeypatch, wazuh_mock):
     [
         ("True Positive", "monitor", "in_progress", "medium", "llm_verdict_tp"),
         ("True Positive", "valid_action", "in_progress", "medium", "llm_verdict_tp"),
-        ("False Positive", "monitor", "closed", "low", "llm_verdict_fp"),
-        (None, "valid_action", "closed", "low", "validated_valid_action"),
+        ("False Positive", "monitor", "in_progress", "low", "independent_authorization_missing"),
+        (None, "valid_action", "in_progress", "low", "independent_authorization_missing"),
+        ("Pending", "valid_action", "in_progress", "low", "independent_authorization_missing"),
+        ("False Positive", "valid_action", "in_progress", "low", "independent_authorization_missing"),
         ("Pending", "monitor", "in_progress", "low", "verdict_unresolved"),
         ("Unknown", "monitor", "in_progress", "low", "verdict_unresolved"),
         (None, "monitor", "in_progress", "low", "verdict_unresolved"),
-        (None, "valid_action, monitor", "in_progress", "low", "verdict_unresolved"),
+        (None, "valid_action, monitor", "in_progress", "low", "independent_authorization_missing"),
     ],
 )
 def test_low_automatic_verdict(

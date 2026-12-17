@@ -115,6 +115,23 @@ def test_render_full_prompt_embeds_context():
     assert "Подбор пароля" in prompt  # кириллица не экранируется (ensure_ascii=False)
 
 
+def modern_result(**changes):
+    from app.services.llm import LIST_KEYS
+
+    return {
+        "verdict": "Pending", "summary": "Результат не подтверждён.",
+        "category": "monitor", "confidence_percent": 85,
+        "recommended_action": "monitor", **{key: [] for key in LIST_KEYS}, **changes,
+    }
+
+
+def legacy_result(**changes):
+    return {
+        "description": "Синтетическое событие", "category": "monitor",
+        "explanation": "Требуется проверка", "confidence": 0.7, **changes,
+    }
+
+
 def test_analyze_incident_new_format(monkeypatch):
     """Новый формат ответа модели: verdict/summary/списки/category/confidence_percent.
 
@@ -127,11 +144,14 @@ def test_analyze_incident_new_format(monkeypatch):
         "verdict": "True Positive",
         "summary": "Учётная запись admin выполнила перебор паролей на хосте web-01",
         "command_explanation": [
-            "hydra -l admin -P pass.txt ssh://10.0.0.5 — перебор паролей по SSH"
+            "Синтетический датчик сообщил об отказе входа."
         ],
         "suspicious_fragments": [],
-        "process_tree": ["systemd -> sshd -> hydra"],
-        "recommendations": ["Заблокировать IP 10.0.0.5 на межсетевом экране"],
+        "possible_legitimate_indicators": [],
+        "affected_entities": [],
+        "missing_data": [],
+        "process_tree": ["test-agent -> auth-service"],
+        "recommendations": ["Заблокировать IP 192.0.2.5 на межсетевом экране"],
         "recommended_action": "block_ip, isolate_host",
         "category": "brute_force",
         "confidence_percent": 85,
@@ -146,46 +166,37 @@ def test_analyze_incident_new_format(monkeypatch):
     assert result["attack_type"] == "brute_force"
     assert result["confidence"] == 0.85  # 85 процентов → 0.85 в шкале 0..1
     assert "Вердикт" in result["explanation"]  # сгенерирован из вердикта
-    assert result["recommended_action"] == "block_ip, isolate_host"  # без валидации
-    assert result["process_tree"] == ["systemd -> sshd -> hydra"]
+    assert result["recommended_action"] == "block_ip, isolate_host"  # строка совместимых кодов не меняется
+    assert result["process_tree"] == ["test-agent -> auth-service"]
     assert result["command_explanation"] == [llm_result["command_explanation"][0]]
-    assert result["recommendations"] == ["Заблокировать IP 10.0.0.5 на межсетевом экране"]
-    # пустые/отсутствующие списки нормализуются в []
+    assert result["recommendations"] == ["Заблокировать IP 192.0.2.5 на межсетевом экране"]
+    # обязательные пустые списки сохраняются
     assert result["suspicious_fragments"] == []
     assert result["possible_legitimate_indicators"] == []
     assert result["affected_entities"] == []
     assert result["missing_data"] == []
 
 
-def test_analyze_incident_verdict_normalization(monkeypatch):
-    """Вердикт приводится к канону: регистр игнорируется, tp/fp — сокращения,
-    неизвестное или отсутствующее значение → "Pending"."""
-    from app.services import llm
-
-    assert run_analyze(monkeypatch, {"verdict": "true positive"})["verdict"] == "True Positive"
-    assert run_analyze(monkeypatch, {"verdict": "tp"})["verdict"] == "True Positive"
-    assert run_analyze(monkeypatch, {"verdict": "fp"})["verdict"] == "False Positive"
-    assert run_analyze(monkeypatch, {"verdict": "False Positive"})["verdict"] == "False Positive"
-    assert run_analyze(monkeypatch, {"verdict": "pending"})["verdict"] == "Pending"
-    assert run_analyze(monkeypatch, {"verdict": "мусор"})["verdict"] == "Pending"
-    assert run_analyze(monkeypatch, {})["verdict"] == "Pending"  # вердикта нет
+@pytest.mark.parametrize(("raw", "canonical"), [
+    ("true positive", "True Positive"), ("tp", "True Positive"),
+    ("fp", "False Positive"), ("False Positive", "False Positive"), ("pending", "Pending"),
+])
+def test_analyze_incident_verdict_normalization(monkeypatch, raw, canonical):
+    """Исторические сокращения сохраняются только в полном старом формате."""
+    assert run_analyze(monkeypatch, legacy_result(verdict=raw))["verdict"] == canonical
 
 
-def test_analyze_incident_confidence_percent_clamp(monkeypatch):
-    """confidence_percent: clamp в 0..100 и перевод в шкалу 0..1; старый
-    confidence используется при отсутствии confidence_percent."""
-    from app.services import llm
+@pytest.mark.parametrize("value", [
+    modern_result(verdict="unknown"), modern_result(verdict="tp"), {"verdict": "Pending"},
+    modern_result(confidence_percent=150), modern_result(confidence_percent=-1),
+    {"category": "monitor", "confidence": 0.7}, {"category": "monitor"}, {},
+])
+def test_analyze_incident_rejects_bad_verdict_and_confidence(monkeypatch, value):
+    """Нет подстановки вердикта, clamp или смешивания двух форматов."""
+    from app.services.llm import LLMResponseValidationError
 
-    result = run_analyze(monkeypatch, {"verdict": "Pending", "confidence_percent": 150})
-    assert result["confidence"] == 1.0  # 150 → clamp до 100 → 1.0
-
-    # confidence_percent нет — берётся старый confidence (доля 0..1)
-    result = run_analyze(monkeypatch, {"category": "monitor", "confidence": 0.7})
-    assert result["confidence"] == 0.7
-
-    # нет ни того, ни другого → None
-    result = run_analyze(monkeypatch, {"category": "monitor"})
-    assert result["confidence"] is None
+    with pytest.raises(LLMResponseValidationError):
+        run_analyze(monkeypatch, value)
 
 
 def test_analyze_incident_legacy_format(monkeypatch):
@@ -214,9 +225,9 @@ def test_analyze_incident_legacy_format(monkeypatch):
     assert result["command_explanation"] == []  # списковые поля нового формата пусты
 
 
-def test_analyze_incident_recommended_action_passthrough(monkeypatch):
-    """Если LLM вернул recommended_action, он передаётся без подмены."""
-    from app.services import llm
+def test_analyze_incident_legacy_disruptive_action_without_verdict_is_rejected(monkeypatch):
+    """Двусмысленный старый ответ не передаёт ограничительное действие."""
+    from app.services.llm import LLMResponseValidationError
 
     llm_result = {
         "description": "Обнаружено вредоносное ПО",
@@ -226,10 +237,8 @@ def test_analyze_incident_recommended_action_passthrough(monkeypatch):
         "recommended_action": "isolate_host",
     }
 
-    result = run_analyze(monkeypatch, llm_result)
-
-    assert result["recommended_action"] == "isolate_host"
-    assert result["attack_type"] == "malware"
+    with pytest.raises(LLMResponseValidationError):
+        run_analyze(monkeypatch, llm_result)
 
 
 def test_analyze_incident_request_format(monkeypatch):
@@ -237,7 +246,7 @@ def test_analyze_incident_request_format(monkeypatch):
     промпт, user-сообщение начинается с защитного префикса."""
     from app.services import llm
 
-    body = {"message": {"content": json.dumps({"category": "monitor"})}}
+    body = {"message": {"content": json.dumps(modern_result())}}
     fake_client_cls = make_fake_client(body)
     monkeypatch.setattr(llm.httpx, "AsyncClient", fake_client_cls)
 
@@ -276,7 +285,7 @@ def test_analyze_incident_empty_content_raises(monkeypatch):
         llm.httpx, "AsyncClient", make_fake_client({"message": {"content": ""}})
     )
 
-    with pytest.raises(ValueError, match="empty response"):
+    with pytest.raises(llm.LLMResponseValidationError):
         asyncio.run(llm.analyze_incident({"id": 3}))
 
 
@@ -287,5 +296,5 @@ def test_analyze_incident_non_object_json_raises(monkeypatch):
     body = {"message": {"content": json.dumps([1, 2, 3])}}
     monkeypatch.setattr(llm.httpx, "AsyncClient", make_fake_client(body))
 
-    with pytest.raises(ValueError, match="JSON object"):
+    with pytest.raises(llm.LLMResponseValidationError):
         asyncio.run(llm.analyze_incident({"id": 4}))

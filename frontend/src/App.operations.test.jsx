@@ -161,3 +161,28 @@ it('cancels the old job poll and ignores its late completion when switching inci
   expect(request.mock.calls.filter(([path]) => path === '/incidents/11')).toHaveLength(1);
   expect(screen.queryByRole('heading', { name: 'Результат анализа' })).toBeNull();
 });
+
+it('shows that a model recommendation lacks independent confirmation', async () => {
+  const review = {
+    id: 64,
+    created_at: '2026-10-25T00:00:00Z',
+    recommended_action: 'valid_action',
+    response_raw: {
+      recommendation: { verdict: 'False Positive', summary: 'Синтетическое наблюдение.' },
+      auto_decision: { state: 'kept_open', reason: 'independent_authorization_missing' },
+    },
+  };
+  request.mockImplementation(async (path) => {
+    switch (path) {
+      case '/incidents/page?limit=50&offset=0': return page([first]);
+      case '/health': return { status: 'ok' };
+      case '/incidents/11': return detail({ analyses: [review], analysis_version: review.id });
+      default: throw new Error('Unexpected mocked route: ' + path);
+    }
+  });
+  render(<App user={currentUser} />);
+  await selectFirst();
+  expect(await screen.findByText(/Независимого подтверждения нет; инцидент оставлен открытым/)).toBeVisible();
+  expect(screen.queryByText('✓ Проверено')).toBeNull();
+  expect(request.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
+});

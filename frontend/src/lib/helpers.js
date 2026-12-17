@@ -84,9 +84,8 @@ export function resultExecutionBadge(result) {
   if (resultNeedsConfirmation(result)) return { cls: 'badge-pending', text: 'ОЖИДАЕТ' };
   if (result?.execution?.mode === 'manual_run') {
     if (NON_RUNNABLE_ACTIONS.has(result.action)) {
-      // valid_action: технического запуска нет — инцидент закрывается
-      // оператором штатным флоу (правка заказчика №3)
-      return { cls: 'badge-pending', text: 'К ЗАКРЫТИЮ' };
+      // A model's valid_action recommendation is not authorization to close.
+      return { cls: 'badge-pending', text: 'НА ПРОВЕРКУ' };
     }
     // [17] ручной режим: playbook выполнит оператор кнопкой «▶ Выполнить»
     return { cls: 'badge-pending', text: 'ОЖИДАЕТ ЗАПУСКА' };

@@ -288,6 +288,11 @@ export default function App({ user, onLogout }) {
   // [18] Структурированные поля вердикта LLM: у свежего анализа — в recommendation,
   // у панели из истории — в response_raw.recommendation (см. structuredAnalysis).
   const structured = useMemo(() => structuredAnalysis(analysis), [analysis]);
+  const reviewDecision = analysis?.response_raw?.auto_decision;
+  const needsIndependentReview = !incidentClosed &&
+    reviewDecision?.state === 'kept_open' &&
+    reviewDecision?.reason === 'independent_authorization_missing';
+
 
   // [18] Результаты анализа по каждому действию — для бокса «Предложенные действия»
   const resultItems = analysisResults(analysis);
@@ -734,7 +739,7 @@ export default function App({ user, onLogout }) {
                       {analysis?.fromHistory && (
                         <span className="initiated-badge history" title="Показан результат последнего анализа; запусти анализ заново для свежего">из истории</span>
                       )}
-                      <span className="approved">✓ Проверено</span>
+                      <span>Вывод модели</span>
                     </span>
                   </div>
                   {/* [18] Строка вердикта LLM; у старых анализов вердикта нет — бейдж не показываем */}
@@ -749,6 +754,11 @@ export default function App({ user, onLogout }) {
                     )}
                     <span className="verdict-confidence">Уверенность: <b>{confPct(analysis.recommendation?.confidence)}</b></span>
                   </div>
+                  {needsIndependentReview && (
+                    <div className="result-notice" role="status">
+                      {reviewDecision.detail || 'Требуется проверка оператора. Независимого подтверждения нет; инцидент оставлен открытым.'}
+                    </div>
+                  )}
                   <div className="recommendation">
                     <div>
                       <label>Рекомендованное действие</label>

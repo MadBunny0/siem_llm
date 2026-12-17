@@ -146,7 +146,12 @@ async def _process_claimed_job(job_id: int) -> None:
                         "Инцидент изменился во время ожидания или анализа. Результат не применён.")
                 return
             if result.get("error"):
-                _finish(db, job_id, token, None, "Модель не завершила анализ.")
+                message = (
+                    "Некорректная структура ответа модели. Результат не применён."
+                    if result.get("error_code") == "invalid_model_response"
+                    else "Не удалось получить ответ от сервиса модели."
+                )
+                _finish(db, job_id, token, None, message)
                 return
             _finish(db, job_id, token, result["analysis_id"], None)
         except Exception:

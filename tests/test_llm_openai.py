@@ -71,6 +71,16 @@ def openai_body(llm_result):
     }
 
 
+def modern_result():
+    from app.services.llm import LIST_KEYS
+
+    return {
+        "verdict": "Pending", "summary": "резюме", "category": "monitor",
+        "confidence_percent": 50, "recommended_action": "monitor",
+        **{key: [] for key in LIST_KEYS},
+    }
+
+
 def test_openai_request_format(monkeypatch):
     """Запрос к провайдеру: URL .../chat/completions, Bearer-заголовок,
     model/messages/max_tokens/temperature, без опций Ollama (num_ctx и пр.)."""
@@ -79,7 +89,7 @@ def test_openai_request_format(monkeypatch):
     result, fake_cls = run_analyze(
         monkeypatch,
         "openai",
-        openai_body({"verdict": "Pending", "summary": "резюме"}),
+        openai_body(modern_result()),
         api_key="test-token-123",
     )
 
@@ -108,7 +118,7 @@ def test_openai_empty_key_sends_no_headers(monkeypatch):
     """Без llm_api_key заголовок Authorization не отправляется (локальные
     OpenAI-совместимые шлюзы без авторизации)."""
     _, fake_cls = run_analyze(
-        monkeypatch, "openai", openai_body({"verdict": "Pending"}), api_key=""
+        monkeypatch, "openai", openai_body(modern_result()), api_key=""
     )
     assert fake_cls.requests[0]["headers"] is None
 
@@ -118,7 +128,10 @@ def test_openai_legacy_format_and_verdict_normalization(monkeypatch):
     result, _ = run_analyze(
         monkeypatch,
         "openai",
-        openai_body({"verdict": "tp", "category": "brute_force", "confidence_percent": 85}),
+        openai_body({
+            "verdict": "tp", "category": "brute_force", "confidence": 85,
+            "description": "Синтетический вход", "explanation": "Результат наблюдался",
+        }),
     )
     assert result["verdict"] == "True Positive"
     assert result["attack_type"] == "brute_force"
@@ -129,7 +142,9 @@ def test_openai_no_choices_raises(monkeypatch):
     """Ответ без choices (например ошибка провайдера в JSON) — ValueError."""
     import pytest
 
-    with pytest.raises(ValueError, match="no choices"):
+    from app.services.llm import LLMResponseValidationError
+
+    with pytest.raises(LLMResponseValidationError):
         run_analyze(monkeypatch, "openai", {"error": {"message": "boom"}})
 
 
@@ -137,7 +152,9 @@ def test_openai_empty_content_raises(monkeypatch):
     """Пустой content у провайдера — тот же отказ, что у пустого Ollama."""
     import pytest
 
-    with pytest.raises(ValueError, match="empty response"):
+    from app.services.llm import LLMResponseValidationError
+
+    with pytest.raises(LLMResponseValidationError):
         run_analyze(monkeypatch, "openai", {"choices": [{"message": {"content": ""}}]})
 
 
@@ -146,7 +163,7 @@ def test_default_provider_is_ollama(monkeypatch):
     (URL /api/chat, format=json, options, keep_alive)."""
     from app.services import llm
 
-    body = {"message": {"content": json.dumps({"category": "monitor"})}}
+    body = {"message": {"content": json.dumps(modern_result())}}
     fake_cls = make_fake_client(body)
     monkeypatch.setattr(llm.httpx, "AsyncClient", fake_cls)
     assert settings.llm_provider == "ollama"
