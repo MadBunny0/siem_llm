@@ -804,6 +804,7 @@ def test_auto_analysis_closes_low_incident(client, db_session, engine, monkeypat
             "confidence": 0.9,
             "explanation": "e",
             "recommended_action": "monitor",
+            "verdict": "False Positive",
         }
 
     monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
@@ -891,9 +892,8 @@ def test_auto_analysis_escalates_low_on_tp(client, db_session, engine, monkeypat
     )
 
 
-def test_auto_close_still_fires_on_pending_verdict(client, db_session, engine, monkeypatch):
-    """Эскалация не затрагивает прежнее поведение: low + вердикт Pending
-    (доказательств компрометации нет) → автозакрытие выполняется как прежде."""
+def test_auto_close_leaves_pending_verdict_open(client, db_session, engine, monkeypatch):
+    """Вердикт Pending не является основанием закрытия: решение за оператором."""
     from sqlalchemy.orm import sessionmaker
 
     _seed_low_rule(db_session)
@@ -917,7 +917,7 @@ def test_auto_close_still_fires_on_pending_verdict(client, db_session, engine, m
     incident_id = data["incident_id"]
     detail = client.get(f"{API}/incidents/{incident_id}").json()
     assert detail["severity"] == "low"
-    assert detail["status"] == "closed"
+    assert detail["status"] == "in_progress"
 
 
 def test_incident_tactic_stable_on_foreign_rule_glue(client, db_session, monkeypatch):
@@ -1090,6 +1090,7 @@ def test_auto_close_skipped_on_assigned_analyst(client, db_session, engine, monk
             "confidence": 0.9,
             "explanation": "e",
             "recommended_action": "monitor",
+            "verdict": "False Positive",
         }
 
     monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
@@ -1134,6 +1135,7 @@ def test_auto_close_disabled_by_empty_levels(client, db_session, engine, monkeyp
             "confidence": 0.9,
             "explanation": "e",
             "recommended_action": "monitor",
+            "verdict": "False Positive",
         }
 
     monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
@@ -1149,11 +1151,11 @@ def test_auto_close_disabled_by_empty_levels(client, db_session, engine, monkeyp
     assert "auto_closed" not in analyses[0].response_raw
 
 
-def test_auto_pipeline_low_blocked_action_still_closes(client, db_session, engine, monkeypatch):
+def test_auto_pipeline_low_blocked_action_without_verdict_stays_open(client, db_session, engine, monkeypatch):
     """Автоконвейер low с действием НЕ по политике (stage-18, фидбек): DVE
     блокирует block_ip для low — ЗАБЛОКИРОВАННОЕ действие не исполняется
     (execution.mode == "blocked", а не simulation playbook'а monitor'а),
-    но инцидент после успешного анализа всё равно закрывается автоматически."""
+    а без явного вердикта инцидент оставлен оператору."""
     from sqlalchemy.orm import sessionmaker
 
     from app.models import Analysis
@@ -1185,10 +1187,10 @@ def test_auto_pipeline_low_blocked_action_still_closes(client, db_session, engin
     result = analyses[0].response_raw["results"][0]
     assert result["validation"]["approved"] is False
     assert result["execution"]["mode"] == "blocked"  # не simulation!
-    # инцидент всё равно закрыт автоконвейером (pending-действий нет)
-    assert analyses[0].response_raw["auto_closed"] is True
+    # Заблокированное действие не заменяет явный вердикт.
+    assert "auto_closed" not in analyses[0].response_raw
     detail = client.get(f"{API}/incidents/{incident_id}").json()
-    assert detail["status"] == "closed"
+    assert detail["status"] == "in_progress"
 
 
 def test_manual_analysis_does_not_auto_close(client, db_session, engine, monkeypatch):
@@ -1213,6 +1215,7 @@ def test_manual_analysis_does_not_auto_close(client, db_session, engine, monkeyp
             "confidence": 0.9,
             "explanation": "e",
             "recommended_action": "monitor",
+            "verdict": "False Positive",
         }
 
     monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)

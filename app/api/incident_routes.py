@@ -5,6 +5,8 @@
 общие хелперы доступа/валидации — в app/api/common.py.
 """
 
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
@@ -136,7 +138,9 @@ def update_incident_status(
     аналитику недоступен (stage-14). Закрытый инцидент допускает только
     возврат в работу (stage-16).
     """
-    incident = get_incident_or_404(db, incident_id)
+    incident = lock_incident(db, incident_id)
+    if incident is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
     _ensure_incident_access(incident, user, assign=True)
     if payload.status not in ALLOWED_INCIDENT_STATUSES:
         raise HTTPException(status_code=422, detail=f"Недопустимый статус: {payload.status}")
@@ -151,6 +155,7 @@ def update_incident_status(
 
     previous = incident.status
     incident.status = payload.status
+    incident.updated_at = datetime.now(timezone.utc)
     # итоговый Summary оператора (фидбек заказчика 2026-11-18): сохраняется
     # при закрытии вместе со статусом (предзаполняется из последнего анализа
     # LLM в диалоге закрытия на фронтенде); None — не менять сохранённое

@@ -4,7 +4,7 @@
 Контекст → Ollama → Decision Validation Engine → playbook → аудит.
 run_auto_analysis — фоновая точка входа (BackgroundTasks из ingest и
 POST /incidents/{id}/analyze); _run_incident_analysis — сам конвейер анализа;
-_maybe_auto_close — автозакрытие low-инцидентов (stage-17).
+_automatic_decision — автозакрытие low-инцидентов (stage-17).
 
 Stage-18 (фидбек): автоанализ и автоконвейер реагирования — только для low
 (AUTO_ANALYSIS_LEVELS); critical/high/medium обрабатывает оператор. Ручной
@@ -48,7 +48,7 @@ async def run_auto_analysis(incident_id: int, initiated_by: str = "auto_analysis
     Запускается и автоконвейером (ingest — initiated_by="auto_analysis"),
     и ручным POST /incidents/{id}/analyze (stage-18: анализ выполняется в фоне,
     чтобы синхронный CPU-инференс не упирался в таймаут nginx). Автозакрытие
-    (_maybe_auto_close, stage-17) — только для автоконвейера: ручной анализ
+    (_automatic_decision, stage-17) — только для автоконвейера: ручной анализ
     никогда не закрывает инцидент автоматически.
     """
     from app.db import SessionLocal
@@ -62,11 +62,11 @@ async def run_auto_analysis(incident_id: int, initiated_by: str = "auto_analysis
             logger.warning("auto_analysis: incident %s not found", incident_id)
             return
         result = await _run_incident_analysis(db, incident, initiated_by=initiated_by)
-        if "error" not in result:
-            if initiated_by == "auto_analysis":
-                _maybe_auto_close(db, incident, result)
         db.commit()
-        logger.info("auto_analysis: incident %s analyzed", incident_id)
+        if result.get("skipped"):
+            logger.info("auto_analysis: incident %s skipped: %s", incident_id, result["skipped"])
+        elif "error" not in result:
+            logger.info("auto_analysis: incident %s analyzed", incident_id)
     except Exception as exc:  # фон не должен ронять приложение
         db.rollback()
         logger.error("auto_analysis failed for incident %s: %s", incident_id, exc)
@@ -100,113 +100,76 @@ def auto_close_levels() -> set[str]:
     return _levels(settings.auto_close_levels or "")
 
 
-def _maybe_auto_close(db: Session, incident: Incident, analysis_result: dict) -> bool:
-    """Автоматическое закрытие инцидента после успешного автоанализа (stage-17).
+def _automatic_decision(
+    db: Session, incident: Incident, analysis: Analysis, recommendation: dict, results: list[dict],
+) -> None:
+    """Apply a verdict while the caller owns the locked incident transaction."""
 
-    Условия (все одновременно): критичность инцидента входит в
-    AUTO_CLOSE_LEVELS; инцидент ещё не закрыт; аналитик не взял его в работу
-    (analyst_id is None); ни одно из рекомендуемых действий не отложено до
-    подтверждения администратора (pending_confirmation).
+    def record_decision(state: str, reason: str, detail: str, **extra) -> dict:
+        decision = {"state": state, "reason": reason, "detail": detail, **extra}
+        raw = dict(analysis.response_raw or {})
+        analysis.response_raw = {**raw, "auto_decision": decision}
+        return decision
 
-    Эскалация критичности (фидбек заказчика 2026-11-18): если вердикт LLM —
-    True Positive (прямые доказательства компрометации по критериям SOC,
-    stage-18 промпт), автозакрытие НЕ выполняется, а критичность инцидента
-    поднимается на один уровень (low→medium→high→critical — меняется только
-    severity, статус и реакции не затрагиваются); в аудит пишется
-    incident_severity_escalated, аналитикам уходит уведомление. Уровень
-    critical не поднимается выше. Разбор критичности в карточке (severity_factors)
-    сохраняет матричное основание — итоговый уровень виден в бейдже карточки
-    и в аудите; зафиксировано в DEVIATIONS.
-
-    Пометка auto_closed ставится в response_raw ПОСЛЕДНЕГО Analysis инцидента
-    (переприсвоение JSON-колонок обязательно — канонический комментарий в
-    app/api/common.py). Изменения сохраняются коммитом вызывающего
-    (run_auto_analysis).
-
-    Диагностируемость (stage-18, фидбек): если критичность инцидента входит
-    в AUTO_CLOSE_LEVELS, но закрытие пропущено по причине (инцидент закреплён
-    за аналитиком или действие ждёт подтверждения) — в аудит пишется
-    incident_auto_close_skipped с reason/detail. Не применимые случаи
-    (severity вне уровней, инцидент уже закрыт) проходят тихо.
-    """
-    # вердикт LLM — из рекомендации (нормализация verdict — stage-18 промпт)
-    verdict = (analysis_result.get("recommendation") or {}).get("verdict")
-    escalation_next = {"low": "medium", "medium": "high", "high": "critical"}
-    if (
-        verdict == "True Positive"
-        and incident.status != "closed"
-        and incident.severity in escalation_next
-    ):
-        previous = incident.severity
-        incident.severity = escalation_next[previous]
-        audit(
-            "incident_severity_escalated",
-            {
-                "initiated_by": "auto_close_check",
-                "reason": "llm_verdict_tp",
-                "verdict": verdict,
-                "from": previous,
-                "to": incident.severity,
-                "risk_score": incident.risk_score,
-            },
-            db=db,
-            incident_id=incident.id,
-        )
-        notify_analyst(db, incident, "incident_severity_escalated")
-        return False
+    verdict = recommendation.get("verdict")
+    if verdict == "True Positive":
+        if incident.severity == "low":
+            incident.severity = "medium"
+            reason = "Вердикт автоанализа True Positive: критичность повышена с low до medium."
+            decision = record_decision(
+                "escalated", "llm_verdict_tp", reason, verdict=verdict,
+                **{"from": "low", "to": "medium"},
+            )
+            # Preserve the original calculation and annotate its subsequent decision.
+            incident.severity_factors = {**(incident.severity_factors or {}), "auto_decision": decision}
+            audit(
+                "incident_severity_escalated",
+                {**decision, "initiated_by": "auto_close_check", "risk_score": incident.risk_score},
+                db=db, incident_id=incident.id,
+            )
+            notify_analyst(db, incident, "incident_severity_escalated")
+        else:
+            record_decision("kept_open", "llm_verdict_tp",
+                            "Вердикт автоанализа True Positive. Нужна проверка оператора.", verdict=verdict)
+        return
 
     if incident.severity not in auto_close_levels():
-        return False
-    if incident.status == "closed":
-        return False
+        return
+
+    def skip(reason: str, detail: str | None, explanation: str) -> None:
+        record_decision("kept_open", reason, explanation, verdict=verdict)
+        audit("incident_auto_close_skipped", {"reason": reason, "detail": detail, "verdict": verdict},
+              db=db, incident_id=incident.id)
+
     if incident.analyst_id is not None:
-        audit(
-            "incident_auto_close_skipped",
-            {
-                "reason": "assigned_to_analyst",
-                "detail": incident.analyst.username if incident.analyst else None,
-            },
-            db=db,
-            incident_id=incident.id,
-        )
-        return False
-    for r in analysis_result.get("results") or []:
-        validation = r.get("validation") or {}
-        execution = r.get("execution") or {}
-        if validation.get("requires_confirmation") or execution.get("mode") == "pending_confirmation":
-            audit(
-                "incident_auto_close_skipped",
-                {
-                    "reason": "action_pending_confirmation",
-                    "detail": r.get("action") or execution.get("action"),
-                },
-                db=db,
-                incident_id=incident.id,
-            )
-            return False
+        skip("assigned_to_analyst", incident.analyst.username if incident.analyst else None,
+             "Инцидент закреплён за аналитиком и оставлен в работе.")
+        return
+    for result in results:
+        if result["validation"].get("requires_confirmation") or result["execution"].get("mode") == "pending_confirmation":
+            skip("action_pending_confirmation", result["action"],
+                 "Действие ждёт подтверждения. Инцидент оставлен в работе.")
+            return
 
+    valid_action = (
+        len(results) == 1 and results[0]["action"] == "valid_action"
+        and results[0]["validation"].get("approved") is True
+        and results[0]["validation"].get("action") == "valid_action"
+    )
+    if verdict != "False Positive" and not valid_action:
+        skip("verdict_unresolved", None, "Вердикт неокончательный: решение оставлено оператору.")
+        return
+
+    reason = "llm_verdict_fp" if verdict == "False Positive" else "validated_valid_action"
+    detail = ("Автоанализ явно признал срабатывание ложным." if reason == "llm_verdict_fp"
+              else "Политика разрешает единственную рекомендацию о допустимой активности.")
+    decision = record_decision("closed", reason, detail, verdict=verdict)
+    analysis.response_raw = {**analysis.response_raw, "auto_closed": True}
     incident.status = "closed"
-    audit(
-        "incident_auto_closed",
-        {
-            "initiated_by": "auto_close",
-            "severity": incident.severity,
-            "risk_score": incident.risk_score,
-        },
-        db=db,
-        incident_id=incident.id,
-    )
+    audit("incident_auto_closed",
+          {**decision, "initiated_by": "auto_close", "severity": incident.severity,
+           "risk_score": incident.risk_score}, db=db, incident_id=incident.id)
     notify_analyst(db, incident, "incident_auto_closed")
-
-    # пометка в последнем анализе: только полное переприсвоение JSON-словаря
-    analysis = db.scalar(
-        select(Analysis)
-        .where(Analysis.incident_id == incident.id)
-        .order_by(Analysis.created_at.desc(), Analysis.id.desc())
-    )
-    if analysis is not None:
-        analysis.response_raw = {**(analysis.response_raw or {}), "auto_closed": True}
-    return True
 
 
 # Ограничение объёма ECS-контекста: маленькой локальной модели (qwen2.5:3b)
@@ -283,10 +246,19 @@ def _event_recommendations(events) -> list[str]:
     return collected
 
 
+def _status_epoch(status: str, updated_at: datetime) -> tuple[str, datetime]:
+    if updated_at.tzinfo is None:
+        # SQLite does not round-trip the timezone for this UTC column.
+        updated_at = updated_at.replace(tzinfo=timezone.utc)
+    return status, updated_at.astimezone(timezone.utc)
+
+
 async def _run_incident_analysis(
     db: Session,
     incident: Incident,
     initiated_by: str = "manual",
+    *,
+    expected_status_epoch: tuple[str, datetime] | None = None,
 ) -> dict:
     """Интеллектуальный анализ инцидента (§3.3.4 + §3.4).
 
@@ -301,9 +273,19 @@ async def _run_incident_analysis(
     выполняет оператор кнопкой «▶ Выполнить» → POST /execute-action.
     Заблокированные DVE действия не исполняются (stage-18), отложенные до
     подтверждения ждут администратора (POST /confirm-action). Автозакрытие
-    low-инцидентов (_maybe_auto_close, stage-17) сохранено — закрывается
+    low-инцидентов (_automatic_decision, stage-17) сохранено — закрывается
     статус, реакции не исполняются.
     """
+    incident_id = incident.id
+    status_epoch = _status_epoch(incident.status, incident.updated_at)
+    if expected_status_epoch is not None and _status_epoch(*expected_status_epoch) != status_epoch:
+        audit("incident_analysis_skipped",
+              {"reason": "incident_status_changed", "original_status": expected_status_epoch[0],
+               "current_status": incident.status, "initiated_by": initiated_by},
+              db=db, incident_id=incident_id)
+        return {"incident_id": incident_id, "skipped": "incident_status_changed"}
+    if incident.status == "closed":
+        return {"incident_id": incident_id, "skipped": "incident_closed"}
     asset = incident.asset
     # контекст ограничен последними 12 событиями (хронологический порядок):
     # промпт должен целиком помещаться в num_ctx (8192) — переполнение окна
@@ -355,24 +337,28 @@ async def _run_incident_analysis(
         "recommendations": _event_recommendations(context_events),
     }
     prompt_text = render_full_prompt(context)
+    # This worker owns a clean session; release its read transaction as well
+    # as any locks before the potentially long inference.
+    db.rollback()
 
     try:
         recommendation = await analyze_incident(context)
     except Exception as exc:
-        audit(
-            "llm_analysis_failed",
-            {"incident_id": incident.id, "error": str(exc)},
-            db=db,
-            incident_id=incident.id,
-        )
-        db.commit()
-        return {"incident_id": incident.id, "error": f"LLM service unavailable: {exc}"}
+        audit("llm_analysis_failed", {"incident_id": incident_id, "error": str(exc)},
+              db=db, incident_id=incident_id)
+        return {"incident_id": incident_id, "error": f"LLM service unavailable: {exc}"}
 
-    # Serialize saving the new version against claims; do not hold this
-    # lock while waiting for the model.
-    incident = lock_incident(db, incident.id)
-    if incident is None or incident.status == "closed":
-        return {"error": "Incident closed or unavailable"}
+    # Coordinate with the operator PATCH and other analysis workers. A stale
+    # recommendation must neither reset status nor become the current plan.
+    incident = lock_incident(db, incident_id)
+    if incident is None:
+        return {"incident_id": incident_id, "skipped": "incident_unavailable"}
+    if _status_epoch(incident.status, incident.updated_at) != status_epoch:
+        audit("incident_analysis_skipped",
+              {"reason": "incident_status_changed", "original_status": status_epoch[0],
+               "current_status": incident.status, "initiated_by": initiated_by},
+              db=db, incident_id=incident_id)
+        return {"incident_id": incident_id, "skipped": "incident_status_changed"}
 
     if "recommended_action" in recommendation and "action" not in recommendation:
         recommendation["action"] = recommendation["recommended_action"]
@@ -431,8 +417,11 @@ async def _run_incident_analysis(
 
         results.append({"action": action, "validation": validation, "execution": execution})
 
+    response_transaction = db.get_transaction()
     if pending_any:
         notify_analyst(db, incident, "action_pending_confirmation")
+        if db.get_transaction() is not response_transaction:
+            raise RuntimeError("Notification preparation invalidated the analysis transaction")
 
     # Сохранение результатов интеллектуального анализа (модель Analysis / LLMAnalysis)
     # Поля по Таблице 3.1 (§3.2 ВКР): описание, тип атаки, достоверность, обоснование, рекомендации
@@ -461,16 +450,19 @@ async def _run_incident_analysis(
     # предполагаемый тип атаки попадает в карточку инцидента (§3.2, p:30)
     incident.attack_type = recommendation.get("attack_type") or incident.attack_type
     incident.status = "in_progress"
-    db.commit()
-    db.refresh(incident)
-    db.commit()
-
-    # ITSM-уведомление аналитикам о результатах анализа LLM
+    incident.updated_at = datetime.now(timezone.utc)
+    if initiated_by == "auto_analysis":
+        _automatic_decision(db, incident, analysis, recommendation, results)
+        if db.get_transaction() is not response_transaction:
+            raise RuntimeError("Automatic decision invalidated the analysis transaction")
     notify_analyst(db, incident, "incident_analyzed")
-    db.commit()
+    if db.get_transaction() is not response_transaction:
+        raise RuntimeError("Notification preparation invalidated the analysis transaction")
+    db.flush()
 
     return {
         "incident_id": incident.id,
+        "analysis_id": analysis.id,
         "recommendation": recommendation,
         "results": results,
         # совместимость с прежним форматом ответа: первый результат
