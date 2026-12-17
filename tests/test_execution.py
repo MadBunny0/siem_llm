@@ -450,12 +450,11 @@ def test_execute_real_terminate_vpn(db, mock_api):
     assert ar_calls(mock_api)[0]["arguments"] == ["kill", "remote-socop"]
 
 
-def test_undo_real_terminate_vpn_idempotent(db, mock_api):
-    """Откат terminate_vpn — повторный kill (идемпотентно): если клиент
-    переподключился, «Сбросить реакции» рвёт сессию ещё раз."""
-    incident, asset = make_incident(db, user="remote-socop")
-    outcome = undo_real_action(db, incident, "terminate_vpn", "remote-socop")
+def test_undo_real_terminate_vpn_is_unsupported_without_contacting_manager(db, mock_api):
+    incident, _ = make_incident(db, user="vpn-test-user")
 
-    assert outcome["executed"] is True
-    assert ar_calls(mock_api)[0]["command"] == "!kill-vpn.sh"
-    assert ar_calls(mock_api)[0]["arguments"] == ["kill", "remote-socop"]
+    outcome = undo_real_action(db, incident, "terminate_vpn", "vpn-test-user")
+
+    assert outcome["executed"] is False
+    assert outcome["reason"] == "rollback_not_supported"
+    assert mock_api.requests == []

@@ -132,6 +132,52 @@ def test_execute_action_mode_real_failed_not_marked(client, db_session):
 # ---------------------------------------------------------------------------
 # POST /reset-actions — откат реальных реакций (stage-23)
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("reversible, manager_down", [(False, False), (True, False), (True, True)])
+def test_reset_actions_reports_vpn_rollback_unsupported(
+    client, db_session, mock_api, reversible, manager_down
+):
+    incident, _ = make_incident(db_session, user="vpn-test-user")
+    vpn = ResponseAction(
+        incident_id=incident.id,
+        action_type="terminate_vpn",
+        initiated_by="manual:test",
+        metadata_json={"mode": "real", "target": "vpn-test-user"},
+    )
+    db_session.add(vpn)
+    if reversible:
+        ip_action = ResponseAction(
+            incident_id=incident.id,
+            action_type="block_ip",
+            initiated_by="manual:test",
+            metadata_json={"mode": "real", "target": "203.0.113.10"},
+        )
+        db_session.add(ip_action)
+    db_session.commit()
+    vpn_id = vpn.id
+    mock_api.net_error = manager_down
+
+    response = client.post(f"{API}/incidents/{incident.id}/reset-actions")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["reset"] is True
+    results = {row["action"]: row for row in payload["undo"]}
+    assert results["terminate_vpn"]["executed"] is False
+    assert results["terminate_vpn"]["reason"] == "rollback_not_supported"
+    db_session.expire_all()
+    assert "undone_at" not in db_session.get(ResponseAction, vpn_id).metadata_json
+    if reversible:
+        assert results["block_ip"]["executed"] is (not manager_down)
+        ar_requests = [r for r in mock_api.requests if r[1].startswith("/active-response")]
+        if manager_down:
+            assert ar_requests == []
+        else:
+            assert len(ar_requests) == 1
+            assert ar_requests[0][2]["command"] == "!block-ip.sh"
+    else:
+        assert mock_api.requests == []
+
+
 def test_reset_actions_performs_undo(client, db_session):
     seed_rule(db_session)
     add_playbook(db_session)

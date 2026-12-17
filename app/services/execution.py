@@ -55,7 +55,7 @@ logger = logging.getLogger("execution")
 # не отдаёт (ERROR 1311 «Invalid command name») — имя с '!' заставляет
 # execd исполнить скрипт напрямую из active-response/bin. Параметры
 # скрипт получает JSON'ом через stdin (argv пуст, протокол Wazuh 4.2+).
-WAZUH_AR_COMMANDS = {
+WAZUH_AR_COMMANDS: dict[str, tuple[str, str, str | None]] = {
     "block_ip": ("!block-ip.sh", "add", "delete"),
     "disable_account": ("!lock-account.sh", "lock", "unlock"),
     "isolate_host": ("!isolate-host.sh", "add", "delete"),
@@ -63,10 +63,8 @@ WAZUH_AR_COMMANDS = {
     # playbook — файл мониторинга и бандл доказательств на ВМ актива
     "monitor": ("!monitor-incident.sh", "start", "stop"),
     "collect_evidence": ("!collect-evidence.sh", "collect", "seal"),
-    # разрыв VPN-сессии нарушителя через management-интерфейс OpenVPN
-    # (вариант отключения доступа: kill <CN>). Откат = повторный kill
-    # (идемпотентно: если клиент переподключился — сессия рвётся снова)
-    "terminate_vpn": ("!kill-vpn.sh", "kill", "kill"),
+    # Разрыв VPN-сессии — одноразовое, необратимое действие.
+    "terminate_vpn": ("!kill-vpn.sh", "kill", None),
 }
 
 
@@ -327,6 +325,11 @@ def _fail_active(
     return result
 
 
+def _requires_wazuh_rollback(action: str) -> bool:
+    mapping = WAZUH_AR_COMMANDS.get(action)
+    return mapping is not None and mapping[2] is not None
+
+
 def undo_real_action(
     db: Session,
     incident: Incident,
@@ -338,7 +341,8 @@ def undo_real_action(
     """Обратная AR-реакция (stage-23): block_ip → delete IP, disable_account →
     unlock, isolate_host → delete (снятие изоляции, скрипт isolate-host.sh
     принимает add|delete). Best-effort: результат {executed, detail} без
-    исключений — ошибки уходят в ответ reset-actions.
+    исключений — ошибки уходят в ответ reset-actions. Необратимые действия
+    возвращают rollback_not_supported без обращения к Wazuh.
 
     client/agent_id — общая сессия менеджера для цикла отката
     (undo_incident_real_actions: одна аутентификация и один список агентов
@@ -357,6 +361,14 @@ def undo_real_action(
             "executed": True,
             "detail": "Пассивное действие — отменять нечего, отметка снята",
         }
+    command, _verb, undo_verb = mapping
+    if undo_verb is None:
+        return {
+            "action": action,
+            "executed": False,
+            "reason": "rollback_not_supported",
+            "detail": "Разрыв VPN-сессии необратим. Повторная команда не отправлена.",
+        }
     asset = incident.asset
     if asset is None:
         return {
@@ -365,7 +377,7 @@ def undo_real_action(
             "detail": "Инцидент не привязан к активу — отмена невозможна",
         }
     if client is not None:
-        return _undo_deliver(client, agent_id, asset.name, action, mapping, target)
+        return _undo_deliver(client, agent_id, asset.name, action, command, undo_verb, target)
     try:
         with WazuhClient() as own_client:
             return _undo_deliver(
@@ -373,7 +385,8 @@ def undo_real_action(
                 own_client.find_agent_id(asset.name),
                 asset.name,
                 action,
-                mapping,
+                command,
+                undo_verb,
                 target,
             )
     except WazuhAPIError as exc:
@@ -385,12 +398,11 @@ def _undo_deliver(
     agent_id: str | None,
     asset_name: str,
     action: str,
-    mapping: tuple[str, str, str],
+    command: str,
+    undo_verb: str,
     target: str | None,
 ) -> dict:
-    """Доставка обратной команды в готовой сессии менеджера — общая ветка
-    одиночного undo_real_action и цикла undo_incident_real_actions."""
-    command, _verb, undo_verb = mapping
+    """Доставка обратной команды уже проверенного обратимого действия."""
     if agent_id is None:
         return {
             "action": action,
@@ -421,16 +433,12 @@ def undo_incident_real_actions(
     incident: Incident,
     requested_by: str | None = None,
 ) -> list[dict]:
-    """Отмена всех активных реальных реакций инцидента (stage-23, «Сбросить
-    реакции»): для каждой записи ResponseAction mode=real без undone_at
-    выполняется обратная AR-команда (best-effort), исполненные откаты
-    помечаются undone_at/undone_by (JSON — полное переприсвоение). Неудачный
-    откат не мешает сбросу отметок: запись остаётся активной в «Реакциях
-    (ВМ)», сброс можно повторить.
+    """Отмена обратимых реакций инцидента при сбросе отметок.
 
-    legacy-cleanup: клиент менеджера и id агента — один раз на цикл
-    (одна аутентификация + один список агентов вместо N); пассивные
-    записи (monitor/collect_evidence) обрабатываются без менеджера.
+    Только успешные откаты получают undone_at/undone_by. Для необратимых
+    действий указывается причина, без отправки команды и изменения записи.
+    Клиент менеджера и ID агента используются повторно только когда есть
+    действия, требующие обратной команды.
     """
     results: list[dict] = []
     records = list(
@@ -451,6 +459,8 @@ def undo_incident_real_actions(
             "executed": outcome.get("executed", False),
             "detail": outcome.get("detail"),
         }
+        if outcome.get("reason"):
+            result_row["reason"] = outcome["reason"]
         if outcome.get("executed"):
             metadata["undone_at"] = datetime.now(timezone.utc).isoformat()
             metadata["undone_by"] = requested_by
@@ -468,7 +478,7 @@ def undo_incident_real_actions(
             )
         results.append(result_row)
 
-    needs_manager = any(WAZUH_AR_COMMANDS.get(record.action_type) for record, _ in active)
+    needs_manager = any(_requires_wazuh_rollback(record.action_type) for record, _ in active)
     if needs_manager and incident.asset is not None:
         try:
             with WazuhClient() as client:
@@ -489,14 +499,15 @@ def undo_incident_real_actions(
             db.flush()
             return results
         except WazuhAPIError as exc:
-            # сессия не установилась (сеть/аутентификация) — ни одна запись не
-            # обработана: каждая получает ошибку, как от самодостаточного вызова
+            # Ошибка менеджера относится только к действиям, требующим AR.
             for record, metadata in active:
-                _apply(
-                    record,
-                    metadata,
-                    {"action": record.action_type, "executed": False, "detail": str(exc)},
+                action = record.action_type
+                outcome = (
+                    {"action": action, "executed": False, "detail": str(exc)}
+                    if _requires_wazuh_rollback(action)
+                    else undo_real_action(db, incident, action, metadata.get("target"))
                 )
+                _apply(record, metadata, outcome)
             db.flush()
             return results
     for record, metadata in active:
@@ -571,11 +582,11 @@ def _save_response_action(
             "command": wazuh.get("command"),
             "arguments": wazuh.get("arguments"),
         }
-        metadata["undo_arguments"] = _ar_arguments(
-            wazuh["command"],
-            WAZUH_AR_COMMANDS[action][2],
-            result.get("target"),
-        )
+        undo_verb = WAZUH_AR_COMMANDS[action][2]
+        if undo_verb is not None:
+            metadata["undo_arguments"] = _ar_arguments(
+                wazuh["command"], undo_verb, result.get("target")
+            )
     if snapshot is not None:
         metadata["snapshot"] = snapshot
     db.add(

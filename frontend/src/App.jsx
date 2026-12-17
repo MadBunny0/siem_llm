@@ -444,13 +444,19 @@ export default function App({ user, onLogout }) {
       const data = await request(`/incidents/${selected.id}/reset-actions`, { method: 'POST' });
       await loadIncidentDetail(selected.id);
       const undo = Array.isArray(data?.undo) ? data.undo : [];
-      const failed = undo.filter(u => u.executed === false);
+      const unsupported = undo.filter(u => u.reason === 'rollback_not_supported');
+      const failed = undo.filter(u => u.executed === false && u.reason !== 'rollback_not_supported');
+      const reverted = undo.filter(u => u.executed === true).length;
+      const messages = ['Отметки выполненных действий сброшены'];
+      if (reverted) messages.push(`Реакций отменено: ${reverted}`);
+      for (const action of unsupported) {
+        messages.push((action.detail || `Отмена ${action.action} не предусмотрена`).replace(/\.$/, ''));
+      }
       if (failed.length) {
-        showErrorToast(`Отметки сброшены; не удалось отменить реакции: ${failed.map(u => u.action).join(', ')}`);
-      } else if (undo.length) {
-        showToast(`Отметки сброшены; реальные реакции отменены (${undo.length})`);
+        messages.push(`Не удалось отменить реакции: ${failed.map(u => u.action).join(', ')}`);
+        showErrorToast(messages.join('. '));
       } else {
-        showToast('Отметки выполненных действий сброшены');
+        showToast(messages.join('. '));
       }
     } catch (e) {
       showErrorToast(e.message);
