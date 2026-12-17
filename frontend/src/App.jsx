@@ -26,6 +26,7 @@ import PlaybooksView from './components/PlaybooksView.jsx';
 // stage-23 (реальные реакции через Wazuh active response): вкладка «Реакции (ВМ)»
 import ResponsesView from './components/ResponsesView.jsx';
 import { request } from './api.js';
+import { AssessmentEvidence, FailedAnalysis, SourceReportedCause } from './components/AssessmentEvidence.jsx';
 import { ActionPlanPreview } from './components/ActionPlanPreview.jsx';
 import { actionPlanRequest, reactionStateLabel, resetOutcomeMessage } from './lib/actionPlans.js';
 import { ANALYSIS_BLOCK_LABELS, TABS, TAB_META, latestAnalysis } from './constants.js';
@@ -288,6 +289,8 @@ export default function App({ user, onLogout }) {
   // [18] Структурированные поля вердикта LLM: у свежего анализа — в recommendation,
   // у панели из истории — в response_raw.recommendation (см. structuredAnalysis).
   const structured = useMemo(() => structuredAnalysis(analysis), [analysis]);
+  const assessment = analysis?.response_raw?.assessment;
+  const evidenceAssessment = ['ollama_evidence_v1', 'unverified_provider_v1'].includes(assessment?.source);
   const reviewDecision = analysis?.response_raw?.auto_decision;
   const needsIndependentReview = !incidentClosed &&
     reviewDecision?.state === 'kept_open' &&
@@ -703,7 +706,7 @@ export default function App({ user, onLogout }) {
                     analysisJob?.state === 'running' ? 'Выполняется анализ...' : 'Планируется анализ...'
                   }</> :
                    incidentClosed ? 'Инцидент закрыт — верните в работу' :
-                   analysisDone ? '✓ Анализ выполнен' :
+                   analysisDone ? (analysisJob?.state === 'failed' ? 'Есть предыдущий анализ' : '✓ Анализ выполнен') :
                    '✦ Запустить интеллектуальный анализ'}
                 </button>
                 {analysisDone && !analyzing && !incidentClosed && (
@@ -719,18 +722,21 @@ export default function App({ user, onLogout }) {
               </div>
 
               {analysisJob?.state === 'failed' && (
-                <div className="alert error" role="alert">
-                  Анализ не завершился{analysisJob.error ? `: ${analysisJob.error}` : ''}
-                </div>
+                <FailedAnalysis error={analysisJob.error} hasHistory={!!analysis} />
               )}
               {jobPollError?.incidentId === selected?.id && analyzing && (
                 <small role="status">Не удалось проверить задание. Повторяем запрос статуса.</small>
               )}
 
+              {(!evidenceAssessment || analysisJob?.state === 'failed' || assessment?.source !== 'ollama_evidence_v1') &&
+                incidentDetail?.source_reported_cause && (
+                  <SourceReportedCause cause={incidentDetail.source_reported_cause} />
+                )}
+
               {analysis && (
                 <div className={`analysis-result${analyzing ? ' busy-dim' : ''}`}>
                   <div className="result-head">
-                    <h3>Результат анализа</h3>
+                    <h3>{analysisJob?.state === 'failed' ? 'Предыдущий анализ' : 'Результат анализа'}</h3>
                     <span className="result-head-right">
                       {freshBadge && (
                         <span className={`initiated-badge ${freshBadge.cls}`} title={freshBadge.title}>{freshBadge.text}</span>
@@ -739,9 +745,12 @@ export default function App({ user, onLogout }) {
                       {analysis?.fromHistory && (
                         <span className="initiated-badge history" title="Показан результат последнего анализа; запусти анализ заново для свежего">из истории</span>
                       )}
-                      <span>Вывод модели</span>
+                      <span>{evidenceAssessment ? 'Справочная оценка' : 'Вывод модели'}</span>
                     </span>
                   </div>
+                  {evidenceAssessment ? (
+                    <AssessmentEvidence assessment={assessment} decision={reviewDecision?.detail} showSource={analysisJob?.state !== 'failed'} />
+                  ) : (<>
                   {/* [18] Строка вердикта LLM; у старых анализов вердикта нет — бейдж не показываем */}
                   <div className="verdict-row">
                     {structured.verdict && (
@@ -752,7 +761,7 @@ export default function App({ user, onLogout }) {
                         {verdictBadge(structured.verdict).text}
                       </span>
                     )}
-                    <span className="verdict-confidence">Уверенность: <b>{confPct(analysis.recommendation?.confidence)}</b></span>
+                    {analysis.recommendation?.confidence != null && (<span className="verdict-confidence">Уверенность: <b>{confPct(analysis.recommendation?.confidence)}</b></span>)}
                   </div>
                   {needsIndependentReview && (
                     <div className="result-notice" role="status">
@@ -811,6 +820,7 @@ export default function App({ user, onLogout }) {
                       </details>
                     ) : null;
                   })()}
+                  </>)}
                   {/* [18] Предложенные действия — отдельные боксы (result-item) внутри общего бокса;
                       Stage 11: по одному результату на каждое действие из перечня LLM
                       (fallback на старый одиночный формат — см. analysisResults) */}

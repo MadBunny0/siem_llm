@@ -113,7 +113,7 @@ it('uses the exact ID returned by analyze and reports its failure without inferr
     switch (path) {
       case '/incidents/page?limit=50&offset=0': return page([first]);
       case '/health': return { status: 'ok' };
-      case '/incidents/11': return detail();
+      case '/incidents/11': return detail({ source_reported_cause: {event_id: 41, quote: 'из-за неполных данных'} });
       case '/incidents/11/analyze':
         expect(options.method).toBe('POST');
         return { incident_id: 11, job_id: 72, analysis: { scheduled: true, job_id: 72, state: 'running' } };
@@ -127,6 +127,9 @@ it('uses the exact ID returned by analyze and reports its failure without inferr
   expect(await screen.findByRole('button', { name: 'Выполняется анализ...' })).toBeDisabled();
   await act(async () => { failed.resolve({ id: 72, incident_id: 11, state: 'failed', error: 'Ошибка тестового анализатора' }); });
   expect(await screen.findByRole('alert')).toHaveTextContent('Ошибка тестового анализатора');
+  expect(screen.getByRole('alert')).toHaveTextContent('Доступны исходные события SIEM. Вывод модели не получен.');
+  expect(screen.getByLabelText('Причина из журнала').querySelector('pre').textContent).toBe('из-за неполных данных');
+  expect(screen.queryByRole('heading', { name: 'Результат анализа' })).toBeNull();
   expect(screen.getByRole('button', { name: /Запустить интеллектуальный анализ/ })).toBeEnabled();
 });
 

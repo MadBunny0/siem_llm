@@ -22,7 +22,7 @@ from app.db import get_db
 from app.models import AnalysisJob, Asset, Incident, ResponsePlan, User
 from app.schemas import (
     AnalysisJobOut, ExecuteActionIn, IncidentDetailOut, IncidentOut, IncidentPageOut, IncidentStatusIn,
-    PrepareActionIn, ResponsePlanOut,
+    PrepareActionIn, ReportedCauseOut, ResponsePlanOut,
 )
 from app.services.audit import audit
 from app.services.auth import get_current_user, require_admin
@@ -34,6 +34,7 @@ from app.services.response_plans import (
     PlanUnavailable, analysis_version, lock_incident, prepare_route, public_plan, response_scope,
 )
 from app.services.network_zones import resolve_source_zones
+from app.services.llm_contract import incident_source_cause
 
 router = APIRouter()
 
@@ -182,6 +183,9 @@ def incident_detail(
         db, (event.src_ip for event in incident.events)
     )
     detail.analysis_version = analysis_version(db, incident_id)
+    reported_cause = incident_source_cause(incident.events, incident.severity_factors)
+    if reported_cause is not None:
+        detail.source_reported_cause = ReportedCauseOut.model_validate(reported_cause)
     job = latest_job(db, incident_id)
     if job is not None:
         detail.analysis_job = AnalysisJobOut.model_validate(job_info(job))

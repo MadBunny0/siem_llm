@@ -196,10 +196,16 @@ class AnalysisJobOut(BaseModel):
     error: str | None = None
 
 
+class ReportedCauseOut(BaseModel):
+    event_id: int
+    quote: str
+
+
 class IncidentDetailOut(IncidentOut):
     """Детальная карточка инцидента: события, история анализов, актив (§3.2)."""
 
     analysis_job: AnalysisJobOut | None = None
+    source_reported_cause: ReportedCauseOut | None = None
     analysis_version: int = 0
     action_plans: list[ResponsePlanOut] = Field(default_factory=list)
 

@@ -4,14 +4,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://siem:siem@localhost:5432/siem"
     ollama_url: str = "http://localhost:11434"
-    ollama_model: str = "qwen2.5:3b"
+    ollama_model: str = "qwen3:4b-instruct-2507-q4_K_M"
     # производительность инференса (stage-18, фидбек «qwen очень долго отрабатывает»):
     # num_ctx — окно контекста (дефолт Ollama 2048 меньше нашего промпта с
     # ECS-JSON — модель теряла контекст); num_predict — потолок генерации
     # (реальный ответ укладывается, ограничивает «расползание»); keep_alive —
     # сколько держать модель в памяти после запроса (иначе каждый холодный
     # анализ платит десятки секунд за загрузку модели)
-    ollama_num_ctx: int = 8192
+    ollama_num_ctx: int = 4096
+    ollama_timeout_seconds: float = 75.0  # native Ollama only
     ollama_num_predict: int = 2048
     ollama_keep_alive: str = "30m"
     # температура генерации (stage-24): строгий JSON-анализ на 3B-модели при

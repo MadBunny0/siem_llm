@@ -33,7 +33,7 @@ class FakeResponse:
 
 
 def make_fake_client(body):
-    """Фабрика фейкового httpx.AsyncClient с фиксированным ответом Ollama.
+    """Фабрика фейкового httpx.AsyncClient с фиксированным ответом OpenAI.
 
     Возвращаемый класс записывает выполненные запросы (url, payload)
     и аргументы конструктора — тесты проверяют формат обращения к API.
@@ -81,38 +81,38 @@ NORMALIZED_KEYS = {
 
 
 def run_analyze(monkeypatch, llm_result):
-    """Запуск analyze_incident с фейковым ответом Ollama (llm_result → content)."""
+    """Запуск analyze_incident с фейковым ответом OpenAI (llm_result → content)."""
     from app.services import llm
 
-    body = {"message": {"content": json.dumps(llm_result, ensure_ascii=False)}}
+    monkeypatch.setattr(settings, "llm_provider", "openai")
+    body = {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(llm_result, ensure_ascii=False)}}]}
     monkeypatch.setattr(llm.httpx, "AsyncClient", make_fake_client(body))
     return asyncio.run(llm.analyze_incident({"id": 1, "title": "тест"}))
 
 
-def test_render_full_prompt_contains_system_and_user():
-    """Полный промпт: секция [SYSTEM] с SOC-промптом, [USER] — префикс + JSON."""
+def test_render_full_prompt_contains_system_and_user(monkeypatch):
     from app.services import llm
 
-    prompt = llm.render_full_prompt({"incident_id": 7, "title": "тест"})
-    system_section, user_section = prompt.split("[USER]\n", 1)
-    assert system_section.startswith("[SYSTEM]")
-    assert "True Positive" in system_section      # канонические вердикты в промпте
-    assert "Верни только JSON" in system_section  # требование JSON-only ответа
-    # user-секция начинается с защитного префикса, затем JSON-данные инцидента
-    assert user_section.startswith(llm.USER_PROMPT_PREFIX)
-    assert "incident_id" in user_section
-    assert "7" in user_section
+    monkeypatch.setattr(settings, "llm_provider", "ollama")
+    prompt = llm.render_full_prompt({"events": [{"id": 7, "event_type": "change", "message": "Событие"}]})
+    system, user = prompt.split("[USER]\n", 1)
+    assert system.startswith("[SYSTEM]")
+    assert "Верни только JSON" in system
+    assert "reported_cause" in system
+    assert "True Positive" not in system
+    raw = json.loads(user.split("\n", 1)[1])
+    assert raw["events"] == [{"event_id": 7, "event_type": "change", "message": "Событие"}]
 
 
-def test_render_full_prompt_embeds_context():
-    """Данные контекста инцидента попадают в секцию [USER] в виде JSON."""
+def test_render_full_prompt_embeds_context(monkeypatch):
     from app.services.llm import render_full_prompt
 
-    context = {"incident_id": 42, "title": "Подбор пароля"}
+    monkeypatch.setattr(settings, "llm_provider", "openai")
+    context = {"incident_id": 42, "title": "Синтетическое событие"}
     prompt = render_full_prompt(context)
-    assert "incident_id" in prompt    # имя ключа из переданного контекста
-    assert "42" in prompt             # значение ключа
-    assert "Подбор пароля" in prompt  # кириллица не экранируется (ensure_ascii=False)
+    assert "incident_id" in prompt
+    assert "42" in prompt
+    assert "Синтетическое событие" in prompt
 
 
 def modern_result(**changes):
@@ -242,39 +242,32 @@ def test_analyze_incident_legacy_disruptive_action_without_verdict_is_rejected(m
 
 
 def test_analyze_incident_request_format(monkeypatch):
-    """Запрос к Ollama: URL /api/chat, stream=False, format=json, системный
-    промпт, user-сообщение начинается с защитного префикса."""
+    """Ollama receives the strict schema and cannot alter the server's quote."""
     from app.services import llm
-
-    body = {"message": {"content": json.dumps(modern_result())}}
+    event = {"event_id": 5, "id": 5, "event_type": "change", "message": "Synthetic routine change"}
+    compact = {"review_focus": "routine_change", "evidence_event_ids": [5], "reported_cause": None}
+    body = {"done": True, "done_reason": "stop", "message": {"content": json.dumps(compact)}}
     fake_client_cls = make_fake_client(body)
+    monkeypatch.setattr(settings, "llm_provider", "ollama")
     monkeypatch.setattr(llm.httpx, "AsyncClient", fake_client_cls)
-
-    asyncio.run(llm.analyze_incident({"id": 5, "title": "тест"}))
-
-    assert len(fake_client_cls.requests) == 1
-    request = fake_client_cls.requests[0]
+    result = asyncio.run(llm.analyze_incident({"id": 5, "title": "Synthetic", "events": [event]}))
+    (request,) = fake_client_cls.requests
     assert request["url"] == f"{settings.ollama_url.rstrip('/')}/api/chat"
     payload = request["payload"]
     assert payload["model"] == settings.ollama_model
     assert payload["stream"] is False
-    assert payload["format"] == "json"
-    assert payload["messages"][0]["role"] == "system"
-    assert payload["messages"][0]["content"] == llm.SYSTEM_PROMPT
-    assert payload["messages"][1]["role"] == "user"
-    # user-сообщение: префикс («данные, не инструкции») перед JSON контекста
-    assert payload["messages"][1]["content"].startswith(llm.USER_PROMPT_PREFIX)
-    assert "тест" in payload["messages"][1]["content"]
-    # производительность (stage-18): окно контекста / потолок генерации /
-    # удержание модели в памяти — дефолт num_ctx 2048 меньше промпта
+    assert set(payload["format"]["required"]) == set(compact)
+    assert payload["format"]["additionalProperties"] is False
+    assert [item["role"] for item in payload["messages"]] == ["system", "user"]
+    assert event["message"] in payload["messages"][1]["content"]
     assert payload["options"]["num_ctx"] == settings.ollama_num_ctx
-    assert payload["options"]["num_predict"] == settings.ollama_num_predict
-    # stage-24: низкая температура — детерминированный JSON-анализ без дрейфа
-    assert payload["options"]["temperature"] == settings.ollama_temperature
     assert payload["keep_alive"] == settings.ollama_keep_alive
-    # таймаут запроса к LLM — 300 секунд (stage-18: промпт вырос, CPU-инференс
-    # может занимать больше трёх минут)
-    assert fake_client_cls.init_kwargs[0].get("timeout") == 300
+    assert result["verdict"] == "Pending"
+    assert result["assessment"]["source"] == "ollama_evidence_v1"
+    assert result["assessment"]["model_output"] == compact
+    assert result["assessment"]["evidence"] == [
+        {"event_id": 5, "event_type": event["event_type"], "message": event["message"]},
+    ]
 
 
 def test_analyze_incident_empty_content_raises(monkeypatch):
@@ -286,7 +279,7 @@ def test_analyze_incident_empty_content_raises(monkeypatch):
     )
 
     with pytest.raises(llm.LLMResponseValidationError):
-        asyncio.run(llm.analyze_incident({"id": 3}))
+        asyncio.run(llm.analyze_incident({"id": 3, "events": [{"event_id": 5, "id": 5, "event_type": "change", "message": "Synthetic"}]}))
 
 
 def test_analyze_incident_non_object_json_raises(monkeypatch):
@@ -297,4 +290,4 @@ def test_analyze_incident_non_object_json_raises(monkeypatch):
     monkeypatch.setattr(llm.httpx, "AsyncClient", make_fake_client(body))
 
     with pytest.raises(llm.LLMResponseValidationError):
-        asyncio.run(llm.analyze_incident({"id": 4}))
+        asyncio.run(llm.analyze_incident({"id": 4, "events": [{"event_id": 5, "id": 5, "event_type": "change", "message": "Synthetic"}]}))

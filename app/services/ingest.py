@@ -105,7 +105,7 @@ def ingest_alert(db: Session, alert_payload: dict, *, commit: bool = True) -> tu
         }, False
 
     # 4. Привязка контекста и единая оценка по доказательствам исходного правила.
-    incident = create_or_update_incident(db, related)
+    incident = create_or_update_incident(db, related, trigger=event, winner=rule)
     if incident.rule_id is None:
         incident.rule_id = rule.id
         rule_for_factors = rule

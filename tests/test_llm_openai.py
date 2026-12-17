@@ -158,20 +158,5 @@ def test_openai_empty_content_raises(monkeypatch):
         run_analyze(monkeypatch, "openai", {"choices": [{"message": {"content": ""}}]})
 
 
-def test_default_provider_is_ollama(monkeypatch):
-    """Дефолтный провайдер — ollama: прежнее поведение стенда не меняется
-    (URL /api/chat, format=json, options, keep_alive)."""
-    from app.services import llm
-
-    body = {"message": {"content": json.dumps(modern_result())}}
-    fake_cls = make_fake_client(body)
-    monkeypatch.setattr(llm.httpx, "AsyncClient", fake_cls)
+def test_default_provider_is_ollama():
     assert settings.llm_provider == "ollama"
-
-    asyncio.run(llm.analyze_incident({"id": 2, "title": "тест"}))
-
-    request = fake_cls.requests[0]
-    assert request["url"] == f"{settings.ollama_url.rstrip('/')}/api/chat"
-    assert request["payload"]["format"] == "json"
-    assert "options" in request["payload"]
-    assert request["headers"] is None  # ollama-путь без заголовков

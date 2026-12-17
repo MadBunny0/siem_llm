@@ -2,6 +2,8 @@
 
 import json
 import math
+import re
+from collections.abc import Iterable
 from typing import NoReturn
 
 
@@ -34,6 +36,151 @@ _MODERN_KEYS = frozenset(LIST_KEYS) | {
 }
 _LEGACY_REQUIRED = {"description", "category", "explanation", "confidence"}
 _LEGACY_ALLOWED = _LEGACY_REQUIRED | {"recommended_action", "verdict"}
+
+
+# Topics are questions for the analyst, not attack classes or permitted actions.
+REVIEW_FOCI = {
+    "routine_change": ("Плановые работы и изменения", "Сверить операцию с независимым регламентом, расписанием и журналом изменений."),
+    "authentication": ("Аутентификация", "Сверить записи о попытках входа и зафиксированный исход с независимым журналом учётной записи."),
+    "permissions": ("Права и учётные записи", "Проверить, зафиксировано ли изменение прав и кем оно подтверждено."),
+    "network": ("Сетевое наблюдение", "Сверить источники, назначение и исход наблюдаемых соединений с сетевой телеметрией."),
+    "endpoint": ("Событие на узле", "Сверить действие, его результат и принадлежность наблюдения защищаемому активу."),
+    "data_validation": ("Валидация данных", "Сверить причины отказа проверки и результат принятия или отклонения записей."),
+    "event_delivery": ("Доставка и повторы", "Сопоставить идентификаторы сообщений, повторы и зафиксированные подтверждения доставки."),
+    "service_availability": ("Доступность сервиса", "Сверить журнал доступности, тайм-ауты и результат восстановления."),
+    "undetermined": ("Недостаточно данных для выбора темы", "Сопоставить исходные события с независимыми источниками перед решением."),
+}
+_MAX_SELECTED_EVIDENCE = 3
+EVIDENCE_MESSAGE_CHARS = 320
+_CAUSAL_CUE = re.compile(
+    r"(?:\bиз[-‐‑–]за\b|\bпотому\s+что\b|\bпоскольку\b|\bпричина\s*:|\bbecause\b|\bdue\s+to\b|\breason\s*:)",
+    re.IGNORECASE,
+)
+
+
+def source_cause_candidates(events: list[dict]) -> list[dict]:
+    """Expose only literal bounded source claims. Choosing a claim is left to the model."""
+    claims = []
+    for event in events:
+        for match in _CAUSAL_CUE.finditer(event["message"]):
+            tail = event["message"][match.start():match.start() + 160]
+            quote = re.split(r"[.!?;\n]", tail, maxsplit=1)[0].strip()
+            if len(quote) < 8 or re.fullmatch(
+                r"(?:причина\s*:|reason\s*:)\s*(?:неизвестна|не установлена|unknown|undetermined).*",
+                quote, re.IGNORECASE,
+            ):
+                continue
+            claim = {"event_id": event["event_id"], "quote": quote}
+            if claim not in claims:
+                claims.append(claim)
+            if len(claims) == 6:
+                return claims
+    return claims
+
+
+_OUTCOME_CLAUSE = re.compile(
+    r"\b(?:отклон\w*|отказ\w*|не\s+(?:удал\w*|приня\w*|выполн\w*|"
+    r"запуст\w*)|прерва\w*|отмен\w*|останов\w*|сбой|ошибк\w*|timeout|"
+    r"fail\w*|reject\w*|denied|abort\w*|cancel\w*|stopp\w*)\b",
+    re.IGNORECASE,
+)
+_CONTEXT_ONLY = re.compile(
+    r"\b(?:критичност\w*|уровень|приоритет\w*|классификац\w*|возможно|"
+    r"предполож\w*|гипотез\w*|черновик\w*|hypothes\w*|maybe|severity|priority)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_CAUSE_FIELD = re.compile(r"^(?:причина|reason)\s*:", re.IGNORECASE)
+
+
+def incident_source_cause(events: Iterable, severity_factors: dict | None) -> dict | None:
+    """Return at most one literal source claim, not a verified root cause or a decision.
+
+    Only the correlation trigger is eligible. For a historical single-event
+    incident without an anchor, the single event is unambiguous. A background
+    note, relative timing, a severity explanation or competing reported reasons
+    never become the incident's cause.
+    """
+    anchor_id = (severity_factors or {}).get("formation_anchor_event_id")
+    if type(anchor_id) is int:
+        event = next((item for item in events if item.id == anchor_id), None)
+    else:
+        iterator = iter(events)
+        event = next(iterator, None)
+        if next(iterator, None) is not None:
+            return None
+    if event is None or not isinstance(event.raw_message, str):
+        return None
+    message = event.raw_message[:EVIDENCE_MESSAGE_CHARS]
+    eligible = []
+    for claim in source_cause_candidates([{"event_id": event.id, "message": message}]):
+        prefix = message[:message.find(claim["quote"])]
+        lead = re.split(r"[.!?;\n]", prefix)[-1]
+        if _CONTEXT_ONLY.search(lead) or re.search(r"\b(?:не|not)\s*$", lead, re.IGNORECASE):
+            continue
+        if _EXPLICIT_CAUSE_FIELD.match(claim["quote"]) or _OUTCOME_CLAUSE.search(lead):
+            eligible.append(claim)
+    return eligible[0] if len(eligible) == 1 else None
+
+
+def ollama_evidence_schema(event_ids: list[int], claims: list[dict] | None = None) -> dict:
+    """Constrain the local generator. None of its fields grants operational authority."""
+    if not event_ids or any(type(value) is not int or value < 1 for value in event_ids):
+        _invalid()
+    unique = sorted(set(event_ids))
+    event_id = {"type": "integer", "enum": unique}
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["review_focus", "evidence_event_ids", "reported_cause"],
+        "properties": {
+            "review_focus": {"type": "string", "enum": list(REVIEW_FOCI)},
+            "evidence_event_ids": {
+                "type": "array", "minItems": 1,
+                "maxItems": min(_MAX_SELECTED_EVIDENCE, len(unique)),
+                "items": event_id,
+            },
+            "reported_cause": {"enum": [*claims, None]} if claims is not None else {"anyOf": [
+                {"type": "object", "additionalProperties": False,
+                 "required": ["event_id", "quote"],
+                 "properties": {"event_id": event_id,
+                                "quote": {"type": "string", "minLength": 8, "maxLength": 160}}},
+                {"type": "null"},
+            ]},
+        },
+    }
+
+
+def parse_evidence_selection(content: str, event_ids: list[int],
+                             messages: dict[int, str] | None = None) -> dict:
+    """Independently verify one complete selection and any quoted source claim."""
+    try:
+        result = json.loads(content, object_pairs_hook=_unique_pairs,
+                            parse_constant=_reject_json_constant)
+    except (ValueError, TypeError, RecursionError):
+        _invalid()
+    if not isinstance(result, dict) or result.keys() != {"review_focus", "evidence_event_ids", "reported_cause"}:
+        _invalid()
+    focus, chosen, cause = (result[key] for key in ("review_focus", "evidence_event_ids", "reported_cause"))
+    if not isinstance(focus, str) or focus not in REVIEW_FOCI:
+        _invalid()
+    if not isinstance(chosen, list) or not 1 <= len(chosen) <= _MAX_SELECTED_EVIDENCE:
+        _invalid()
+    admitted = set(event_ids)
+    if any(type(value) is not int or value not in admitted for value in chosen):
+        _invalid()
+    if len(set(chosen)) != len(chosen):
+        _invalid()
+    if cause is not None:
+        if not isinstance(cause, dict) or cause.keys() != {"event_id", "quote"}:
+            _invalid()
+        event_id, quote = cause["event_id"], cause["quote"]
+        if type(event_id) is not int or event_id not in chosen or messages is None:
+            _invalid()
+        fragment = messages.get(event_id)
+        if (not _is_text(quote) or not 8 <= len(quote) <= 160
+                or not isinstance(fragment, str) or quote not in fragment or not _CAUSAL_CUE.search(quote)):
+            _invalid()
+    return {"review_focus": focus, "evidence_event_ids": chosen, "reported_cause": cause}
 
 
 def _invalid() -> NoReturn:

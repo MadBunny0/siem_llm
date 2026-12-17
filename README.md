@@ -14,7 +14,7 @@ Wazuh используется как базовая SIEM-система. Раз
 - PostgreSQL 16
 - Wazuh
 - Ollama
-- Qwen2.5-3B (`qwen2.5:3b`)
+- Qwen3 4B Instruct Q4_K_M (`qwen3:4b-instruct-2507-q4_K_M`)
 - Docker / Docker Compose
 - React + Vite
 - Nginx
@@ -27,7 +27,7 @@ Docker Compose специально разделяет подготовку за
 1. PostgreSQL запускается и проходит healthcheck.
 2. `db-init` после готовности PostgreSQL создаёт все таблицы БД.
 3. Ollama запускается и проходит healthcheck.
-4. `ollama-init` загружает `qwen2.5:3b` в постоянный volume.
+4. `ollama-init` загружает `qwen3:4b-instruct-2507-q4_K_M` в постоянный volume. [Параметры и результаты проверки](docs/LOCAL_LLM.md).
 5. Только после успешного завершения `db-init` и `ollama-init` запускается FastAPI.
 6. Только после healthcheck FastAPI запускается frontend.
 

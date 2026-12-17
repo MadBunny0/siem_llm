@@ -395,16 +395,17 @@ def test_admin_works_with_assigned_incident_without_takeover(client, db_session)
     assert detail["analyst"]["username"] == "analyst1"
 
 
-def test_playbook_description_in_results(client, db_session, engine, monkeypatch):
-    """Результаты анализа содержат русское описание сценария (stage-14)."""
+def test_playbook_description_in_manual_preview_only(client, db_session, engine, monkeypatch):
+    """Текст playbook доступен в операторском превью, а не как разрешение от модели."""
     from sqlalchemy.orm import sessionmaker
 
     # фоновый анализ (stage-18) пишет через app.db.SessionLocal — направляем
     # его в тестовую БД, иначе результат не попадёт в изолированную тестовую схему PostgreSQL
     monkeypatch.setattr("app.db.SessionLocal", sessionmaker(bind=engine))
-    from app.models import CorrelationRule, Playbook
+    from app.models import Asset, CorrelationRule, Playbook, ResponseAction
 
     seed_users(db_session)
+    db_session.add(Asset(name="test-host", type="server", criticality="medium"))
     db_session.add(
         CorrelationRule(
             name="brute_rule", description="t",
@@ -414,8 +415,8 @@ def test_playbook_description_in_results(client, db_session, engine, monkeypatch
     )
     db_session.add(
         Playbook(
-            name="block_ip", description="Блокировка IP-адреса источника подозрительной активности",
-            trigger_conditions={}, allowed_actions=["block_ip"], steps=[], is_active=True,
+            name="collect_evidence", description="Сопоставить тестовые записи",
+            trigger_conditions={}, allowed_actions=["collect_evidence"], steps=[], is_active=True,
         )
     )
     db_session.commit()
@@ -430,21 +431,27 @@ def test_playbook_description_in_results(client, db_session, engine, monkeypatch
     client.post(f"{API}/ingest/wazuh", json={
         "timestamp": "2026-11-04T10:00:00Z",
         "rule": {"level": 10, "description": "test", "groups": ["authentication_failed"]},
-        "agent": {"id": "001", "name": "test-host"},
+        "agent": {"id": "099", "name": "test-host"},
         "data": {"srcip": "192.0.2.10", "dstuser": "root"},
         "full_log": "Failed password",
     })
-    # инцидент не critical (level 10, активов нет) → block_ip без подтверждения
-    # stage-18: анализ выполняется в фоне (TestClient исполняет background task
-    # в том же запросе) — результат читаем из истории анализов инцидента
     resp = client.post(f"{API}/incidents/1/analyze", headers=auth_header(admin_token))
-    assert resp.status_code == 200
-    assert resp.json()["analysis"]["scheduled"] is True
+    assert resp.status_code == 200 and resp.json()["analysis"]["scheduled"] is True
     detail = client.get(f"{API}/incidents/1", headers=auth_header(admin_token)).json()
-    result = detail["analyses"][0]["response_raw"]["results"][0]
-    assert result["validation"]["approved"] is True
-    assert result["execution"].get("playbook_description") == \
-        "Блокировка IP-адреса источника подозрительной активности"
+    assert detail["analyses"][0]["response_raw"]["results"] == []
+    assert detail["action_plans"] == []
+
+    # The operator explicitly chooses a permitted passive action independently of the model.
+    preview = client.post(
+        f"{API}/incidents/1/prepare-action",
+        json={"action": "collect_evidence", "analysis_version": detail["analysis_version"]},
+        headers=auth_header(admin_token),
+    )
+    assert preview.status_code == 200
+    assert preview.json()["plan"]["action"] == "collect_evidence"
+    assert preview.json()["execution"]["playbook_description"] == "Сопоставить тестовые записи"
+    assert preview.json()["execution"]["executed"] is False
+    assert db_session.query(ResponseAction).count() == 0
 
 
 def test_execute_action_permissions(client, db_session):

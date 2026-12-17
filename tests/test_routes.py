@@ -265,8 +265,9 @@ def test_analyze_incident_success(client, db_session, engine, monkeypatch):
     assert len(analyses) == 1
     raw = analyses[0].response_raw
     assert raw["initiated_by"] == "manual"
-    assert raw["recommendation"]["attack_type"] == "brute_force"
-    assert raw["recommendation"]["recommended_action"] == "monitor"
+    assert raw["assessment"]["source"] == "unverified_provider_v1"
+    assert raw["recommendation"]["verdict"] == "Pending"
+    assert raw["recommendation"]["recommended_action"] is None
 
     # инцидент закреплён за вызвавшим пользователем и в работе;
     # stage-17: high (не из AUTO_CLOSE_LEVELS) — playbook НЕ исполняется
@@ -274,8 +275,7 @@ def test_analyze_incident_success(client, db_session, engine, monkeypatch):
     incident = db_session.get(Incident, incident_id)
     assert incident.analyst_id == 1  # фейковый админ из фикстуры client
     assert incident.status == "in_progress"
-    assert raw["results"][0]["execution"]["mode"] == "manual_run"
-    assert raw["results"][0]["execution"]["executed"] is False
+    assert raw["results"] == []
 
     # результаты анализа доступны в общей статистике качества LLM-модуля
     analyses_api = client.get(f"{API}/analyses").json()
@@ -290,7 +290,7 @@ def test_analyze_incident_success(client, db_session, engine, monkeypatch):
         and a["details"]["by"] == "tester"
         for a in logs
     )
-    assert any(
+    assert not any(
         a["event_type"] == "action_awaiting_manual_run"
         and a["incident_id"] == incident_id
         and a["details"]["mode"] == "manual_run"
@@ -401,7 +401,7 @@ def test_manual_playbook_execution_for_high(client, db_session, engine, monkeypa
     assert_scheduled_analysis(resp.json())
 
     raw = db_session.query(Analysis).filter_by(incident_id=incident_id).one().response_raw
-    assert raw["results"][0]["execution"]["mode"] == "manual_run"
+    assert raw["results"] == []
 
     assert client.post(
         f"{API}/playbooks",
@@ -506,7 +506,7 @@ def test_confirm_action_after_saved_analysis(client, db_session, engine, monkeyp
     assert resp.status_code == 200
     assert_scheduled_analysis(resp.json())
     raw = db_session.query(Analysis).filter_by(incident_id=incident_id).one().response_raw
-    assert raw["results"][0]["execution"]["mode"] == "pending_confirmation"
+    assert raw["results"] == []
 
     prepared = prepare_response(client, incident_id, "block_ip")
     assert prepared.status_code == 200
@@ -677,14 +677,8 @@ def test_analyze_multiple_actions(client, db_session, engine, monkeypatch):
 
     # TestClient выполнил фоновую задачу после ответа — проверяем БД
     raw = db_session.query(Analysis).filter_by(incident_id=incident_id).one().response_raw
-    results = raw["results"]
-    assert len(results) == 2
-    assert [r["action"] for r in results] == ["monitor", "collect_evidence"]
-    assert all(r["validation"]["approved"] for r in results)
-    # перечень сохранён целиком (§3.4, p:15), а не первое действие
-    assert raw["recommendation"]["recommended_action"] == "monitor, collect_evidence"
-    analyses = client.get(f"{API}/analyses").json()
-    assert any(a["recommended_action"] == "monitor, collect_evidence" for a in analyses)
+    assert raw["results"] == []
+    assert raw["recommendation"]["recommended_action"] is None
 
 
 def test_planned_mode_default_low(client, db_session, monkeypatch):
@@ -850,11 +844,11 @@ def test_auto_analysis_fp_preserves_low_incident_for_operator(client, db_session
                    for log in logs)
     skipped = next(log for log in logs if log["event_type"] == "incident_auto_close_skipped"
                    and log["incident_id"] == incident_id)
-    assert skipped["details"]["explanation"] == decision["detail"]
+    assert skipped["details"]["detail"] == decision["detail"]
 
 
 
-def test_auto_analysis_escalates_low_on_tp(client, db_session, engine, monkeypatch):
+def test_auto_analysis_leaves_low_unchanged_on_model_tp(client, db_session, engine, monkeypatch):
     """Эскалация критичности (фидбек заказчика 2026-11-18): low-инцидент с
     вердиктом LLM «True Positive» НЕ закрывается автоматически — severity
     поднимается на один уровень (low→medium, меняется только критичность),
@@ -885,8 +879,8 @@ def test_auto_analysis_escalates_low_on_tp(client, db_session, engine, monkeypat
     incident_id = data["incident_id"]
 
     detail = client.get(f"{API}/incidents/{incident_id}").json()
-    # эскалация: low → medium, меняется только критичность
-    assert detail["severity"] == "medium"
+    assert detail["severity"] == data["severity"]
+    assert detail["risk_score"] == data["risk_score"]
     assert detail["status"] == "in_progress"
 
     analyses = db_session.query(Analysis).filter_by(incident_id=incident_id).all()
@@ -894,11 +888,8 @@ def test_auto_analysis_escalates_low_on_tp(client, db_session, engine, monkeypat
     assert "auto_closed" not in (analyses[0].response_raw or {})
 
     logs = client.get(f"{API}/audit-logs").json()
-    entry = next(a for a in logs if a["event_type"] == "incident_severity_escalated")
-    assert entry["incident_id"] == incident_id
-    assert entry["details"]["reason"] == "llm_verdict_tp"
-    assert entry["details"]["from"] == "low"
-    assert entry["details"]["to"] == "medium"
+    assert not any(a["event_type"] == "incident_severity_escalated" for a in logs)
+
 
     assert client.get(f"{API}/notifications").json() == []
 
@@ -931,12 +922,8 @@ def test_auto_close_leaves_pending_verdict_open(client, db_session, engine, monk
     assert detail["status"] == "in_progress"
 
 
-def test_incident_tactic_stable_on_foreign_rule_glue(client, db_session, monkeypatch):
-    """Стабильность тактики критичности (фидбек заказчика 2026-11-18,
-    пункт «проверить правильность расчёта критичности»): инцидент сформирован
-    правилом privilege_escalation; доклейка события другого правила
-    (authentication_failed, связанность по активу) НЕ меняет тактику в разборе
-    критичности — она остаётся по правилу формирования инцидента."""
+def test_incident_tactic_stable_on_independent_rule(client, db_session, monkeypatch):
+    """Unrelated rules on the same asset create independent incidents."""
     seed_rule(
         db_session,
         name="priv_rule",
@@ -964,7 +951,7 @@ def test_incident_tactic_stable_on_foreign_rule_glue(client, db_session, monkeyp
         f"{API}/ingest/wazuh",
         json=make_alert(rule={"level": 7, "description": "t2", "groups": ["authentication_failed"]}),
     )
-    assert resp2.json()["incident_id"] == incident_id  # доклейка в тот же инцидент
+    assert resp2.json()["incident_id"] != incident_id  # самостоятельный инцидент
 
     detail = client.get(f"{API}/incidents/{incident_id}").json()
     factors = detail["severity_factors"]
@@ -1067,16 +1054,17 @@ def test_auto_close_skipped_on_pending_confirmation(client, db_session, engine, 
     assert len(analyses) == 1
     assert analyses[0].response_raw["initiated_by"] == "auto_analysis"
     assert "auto_closed" not in analyses[0].response_raw
-    # действие действительно отложено до подтверждения администратора
-    assert analyses[0].response_raw["execution"]["mode"] == "pending_confirmation"
+    # Рекомендация модели не создаёт план для подтверждения.
+    assert analyses[0].response_raw["results"] == []
+    assert detail["action_plans"] == []
     # аудита автозакрытия нет, но причина скипа диагностируется в аудите
     # (incident_auto_close_skipped, stage-18)
     logs = client.get(f"{API}/audit-logs").json()
     assert not any(a["event_type"] == "incident_auto_closed" for a in logs)
     skipped = next(a for a in logs if a["event_type"] == "incident_auto_close_skipped")
     assert skipped["incident_id"] == incident_id
-    assert skipped["details"]["reason"] == "action_pending_confirmation"
-    assert skipped["details"]["detail"] == "block_ip"
+    assert skipped["details"]["reason"] == "independent_authorization_missing"
+    assert skipped["details"]["state"] == "kept_open"
 
 
 def test_auto_close_skipped_on_assigned_analyst(client, db_session, engine, monkeypatch):
@@ -1123,8 +1111,8 @@ def test_auto_close_skipped_on_assigned_analyst(client, db_session, engine, monk
     logs = client.get(f"{API}/audit-logs").json()
     assert not any(a["event_type"] == "incident_auto_closed" for a in logs)
     skipped = next(a for a in logs if a["event_type"] == "incident_auto_close_skipped")
-    assert skipped["details"]["reason"] == "assigned_to_analyst"
-    assert skipped["details"]["detail"] == "analyst5"  # username аналитика
+    assert skipped["details"]["reason"] == "independent_authorization_missing"
+    assert skipped["details"]["state"] == "kept_open"
 
 
 def test_auto_close_disabled_by_empty_levels(client, db_session, engine, monkeypatch):
@@ -1195,10 +1183,7 @@ def test_auto_pipeline_low_blocked_action_without_verdict_stays_open(client, db_
 
     analyses = db_session.query(Analysis).filter_by(incident_id=incident_id).all()
     assert len(analyses) == 1
-    result = analyses[0].response_raw["results"][0]
-    assert result["validation"]["approved"] is False
-    assert result["execution"]["mode"] == "blocked"  # не simulation!
-    # Заблокированное действие не заменяет явный вердикт.
+    assert analyses[0].response_raw["results"] == []
     assert "auto_closed" not in analyses[0].response_raw
     detail = client.get(f"{API}/incidents/{incident_id}").json()
     assert detail["status"] == "in_progress"
@@ -1810,10 +1795,8 @@ def test_analysis_context_includes_source_zones(client, db_session, engine, monk
     # valid_action проходит DVE пассивно: одобрен, без исполнения
     analyses = db_session.query(Analysis).filter_by(incident_id=incident_id).all()
     assert len(analyses) == 1
-    first_result = analyses[0].response_raw["results"][0]
-    assert first_result["action"] == "valid_action"
-    assert first_result["validation"]["approved"] is True
-    assert first_result["validation"]["action"] == "valid_action"
+    assert analyses[0].response_raw["results"] == []
+    assert analyses[0].response_raw["recommendation"]["recommended_action"] is None
 
 
 def test_low_incident_recon_rule(client, db_session):

@@ -2,15 +2,15 @@
 
 from datetime import datetime, timezone
 
-from httpx import HTTPStatusError
+from httpx import HTTPStatusError, TimeoutException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.common import _not_executed, _validate_with_playbook
 from app.config import settings
 from app.models import Analysis, Incident
 from app.services.audit import audit
 from app.services.llm import LLMResponseValidationError, analyze_incident, render_full_prompt
+from app.services.llm_contract import incident_source_cause
 from app.services.network_zones import resolve_source_zones
 from app.services.response_plans import lock_incident
 
@@ -38,63 +38,11 @@ def auto_close_levels() -> set[str]:
     return _levels(settings.auto_close_levels or "")
 
 
-def _automatic_decision(
-    db: Session, incident: Incident, analysis: Analysis, recommendation: dict, results: list[dict],
-) -> None:
-    """Escalate explicit TP when needed; never close from the model alone."""
-
-    def record_decision(state: str, reason: str, detail: str, **extra) -> dict:
-        decision = {"state": state, "reason": reason, "detail": detail, **extra}
-        raw = dict(analysis.response_raw or {})
-        analysis.response_raw = {**raw, "auto_decision": decision}
-        return decision
-
-    verdict = recommendation.get("verdict")
-    if verdict == "True Positive":
-        if incident.severity == "low":
-            incident.severity = "medium"
-            reason = "Вердикт автоанализа True Positive: критичность повышена с low до medium."
-            decision = record_decision(
-                "escalated", "llm_verdict_tp", reason, verdict=verdict,
-                **{"from": "low", "to": "medium"},
-            )
-            # Preserve the original calculation and annotate its subsequent decision.
-            incident.severity_factors = {**(incident.severity_factors or {}), "auto_decision": decision}
-            audit(
-                "incident_severity_escalated",
-                {**decision, "initiated_by": "auto_close_check", "risk_score": incident.risk_score},
-                db=db, incident_id=incident.id,
-            )
-        else:
-            record_decision("kept_open", "llm_verdict_tp",
-                            "Вердикт автоанализа True Positive. Нужна проверка оператора.", verdict=verdict)
-        return
-
-    def skip(reason: str, detail: str | None, explanation: str) -> None:
-        record_decision("kept_open", reason, explanation, verdict=verdict)
-        audit("incident_auto_close_skipped", {"reason": reason, "detail": detail, "verdict": verdict,
-                                              "explanation": explanation},
-              db=db, incident_id=incident.id)
-
-    if incident.analyst_id is not None:
-        skip("assigned_to_analyst", incident.analyst.username if incident.analyst else None,
-             "Инцидент закреплён за аналитиком и оставлен в работе.")
-        return
-    for result in results:
-        if result["validation"].get("requires_confirmation") or result["execution"].get("mode") == "pending_confirmation":
-            skip("action_pending_confirmation", result["action"],
-                 "Действие ждёт подтверждения. Инцидент оставлен в работе.")
-            return
-
-    # A model verdict and a policy-approved recommendation do not establish
-    # authorized activity. No independent authority is available for closure.
-    # Telemetry flags, zones, categories and roles are not such evidence.
-    if verdict == "False Positive" or any(row["action"] == "valid_action" for row in results):
-        skip("independent_authorization_missing", None,
-             "Вердикт модели или рекомендация о допустимой активности не подтверждены "
-             "независимым источником. Решение оставлено оператору.")
-    else:
-        skip("verdict_unresolved", None, "Вердикт неокончательный: решение оставлено оператору.")
+def _independent_review() -> dict:
+    return {
+        "state": "kept_open", "reason": "independent_authorization_missing", "verdict": "Pending",
+        "detail": "Независимого подтверждения нет. Инцидент оставлен открытым для проверки оператора.",
+    }
 
 
 # Ограничение объёма ECS-контекста: маленькой локальной модели (qwen2.5:3b)
@@ -184,23 +132,9 @@ async def _run_incident_analysis(
     initiated_by: str = "manual",
     *,
     expected_status_epoch: tuple[str, datetime] | None = None,
+    job_id: int | None = None,
 ) -> dict:
-    """Интеллектуальный анализ инцидента (§3.3.4 + §3.4).
-
-    Контекст → Ollama → Decision Validation Engine → аудит. Результаты
-    сохраняются в Analysis (LLMAnalysis); initiated_by: manual | auto_analysis
-    (для UI-бейджа, stage-12).
-
-    Stage-23: автоисполнение рекомендаций удалено вместе с режимом симуляции
-    (по явной команде пользователя 2026-11-05) — реакция всегда реальная
-    (Wazuh active response) и всегда запускается ОПЕРАТОРОМ: анализ любого
-    уровня только рекомендует (execution.mode = "manual_run"), playbook
-    выполняет оператор кнопкой «▶ Выполнить» → POST /execute-action.
-    Заблокированные DVE действия не исполняются (stage-18), отложенные до
-    подтверждения ждут администратора (POST /confirm-action). Автозакрытие
-    low-инцидентов (_automatic_decision, stage-17) сохранено — закрывается
-    статус, реакции не исполняются.
-    """
+    """Persist a versioned advisory result; only independent policy/operator may decide."""
     incident_id = incident.id
     status_epoch = _status_epoch(incident.status, incident.updated_at)
     if expected_status_epoch is not None and _status_epoch(*expected_status_epoch) != status_epoch:
@@ -216,7 +150,13 @@ async def _run_incident_analysis(
     # промпт должен целиком помещаться в num_ctx (8192) — переполнение окна
     # приводит к потере контекста и «сдвигу», что бьёт и по качеству, и по
     # скорости инференса (stage-18, фидбек про скорость)
-    context_events = sorted(incident.events, key=lambda x: x.timestamp)[-12:]
+    anchor = (incident.severity_factors or {}).get("formation_anchor_event_id")
+    ordered = sorted(incident.events, key=lambda event: (event.timestamp, event.id))
+    context_events = ordered[-12:]
+    if type(anchor) is int and not any(event.id == anchor for event in context_events):
+        trigger = next((event for event in ordered if event.id == anchor), None)
+        if trigger is not None:
+            context_events = [trigger, *context_events[-11:]]
     context = {
         "incident_id": incident.id,
         "id": incident.id,
@@ -224,6 +164,7 @@ async def _run_incident_analysis(
         "description": incident.description,
         "severity": incident.severity,
         "risk_score": incident.risk_score,
+        "formation_anchor_event_id": anchor,
         # сведения о защищаемом активе (§3.3.4, p:86)
         "asset": {
             "name": asset.name,
@@ -266,24 +207,26 @@ async def _run_incident_analysis(
     # as any locks before the potentially long inference.
     db.rollback()
 
+    def fail(code: str, message: str, status: int | None = None) -> dict:
+        # Do not log provider output, URL, credentials or exception text.
+        details = {"incident_id": incident_id, "job_id": job_id, "reason": code,
+                   "error": message, "display_mode": "source_evidence_only"}
+        if status is not None:
+            details["http_status"] = status
+        audit("llm_analysis_failed", details, db=db, incident_id=incident_id)
+        return {"incident_id": incident_id, "error_code": code, "error": message}
+
     try:
         recommendation = await analyze_incident(context)
     except LLMResponseValidationError:
-        audit("llm_analysis_failed",
-              {"incident_id": incident_id, "reason": "invalid_model_response",
-               "error": "Ответ модели не соответствует обязательной структуре."},
-              db=db, incident_id=incident_id)
-        return {"incident_id": incident_id, "error_code": "invalid_model_response",
-                "error": "Некорректная структура ответа модели. Результат не применён."}
+        return fail("invalid_model_response",
+                    "Некорректная структура ответа модели. Результат не применён.")
+    except TimeoutException:
+        return fail("model_response_timeout",
+                    "Модель не ответила за отведённое время. Результат не применён.")
     except Exception as exc:
-        # Keep safe diagnostics, not the response body, headers, URL or exception text.
-        failure = {"incident_id": incident_id, "reason": "model_provider_error",
-                   "error": "Не удалось получить ответ от сервиса модели."}
-        if isinstance(exc, HTTPStatusError):
-            failure["http_status"] = exc.response.status_code
-        audit("llm_analysis_failed", failure, db=db, incident_id=incident_id)
-        return {"incident_id": incident_id, "error_code": "model_provider_error",
-                "error": "Не удалось получить ответ от сервиса модели."}
+        status = exc.response.status_code if isinstance(exc, HTTPStatusError) else None
+        return fail("model_provider_error", "Не удалось получить ответ от сервиса модели.", status)
 
     # Coordinate with the operator PATCH and other analysis workers. A stale
     # recommendation must neither reset status nor become the current plan.
@@ -297,101 +240,38 @@ async def _run_incident_analysis(
               db=db, incident_id=incident_id)
         return {"incident_id": incident_id, "skipped": "incident_status_changed"}
 
-    if "recommended_action" in recommendation and "action" not in recommendation:
-        recommendation["action"] = recommendation["recommended_action"]
-    if "explanation" in recommendation and "reason" not in recommendation:
-        recommendation["reason"] = recommendation["explanation"]
+    assessment = recommendation.pop("assessment", None)
+    if assessment is None:
+        # External provider output is explicitly advisory, not operational authority.
+        assessment = {"source": "unverified_provider_v1", "model_output": dict(recommendation)}
+    assessment["source_reported_cause"] = incident_source_cause(incident.events, incident.severity_factors)
+    recommendation.update({"verdict": "Pending", "recommended_action": None, "action": None})
+    decision = _independent_review()
 
-    # Перечень рекомендуемых действий (§3.4, p:15): LLM может вернуть несколько
-    # через запятую — каждое проходит DVE и исполняется по порядку (stage-11)
-    raw_actions = str(recommendation.get("recommended_action") or "monitor")
-    action_list = [a.strip() for a in raw_actions.split(",") if a.strip()] or ["monitor"]
-    recommendation["recommended_action"] = ", ".join(action_list)
-    recommendation["action"] = action_list[0]
-
-    # Decision Validation Engine (§3.4) для каждого действия:
-    # политика уровня риска (из БД) + playbook + актив
-    results: list[dict] = []
-    for action in action_list:
-        playbook, validation = _validate_with_playbook(db, incident, action)
-
-        if validation.get("requires_confirmation"):
-            # Критический актив: действие отложено до подтверждения администратора
-            execution = _not_executed(
-                "pending_confirmation", validation["action"], validation["reason"], playbook
-            )
-        elif not validation["approved"]:
-            # DVE заблокировал действие (заменил на monitor): ничего не
-            # исполняем (stage-18, фидбек). Оператор видит блокировку и причину
-            execution = _not_executed("blocked", action, validation["reason"], playbook)
-        else:
-            # Ручной режим (stage-23): одобренное DVE действие выполняет
-            # ОПЕРАТОР кнопкой «▶ Выполнить» (владелец инцидента или админ,
-            # POST /execute-action → Wazuh active response) — анализ только
-            # рекомендует, реальные реакции не запускаются автоматически
-            execution = _not_executed(
-                "manual_run", validation["action"], validation["reason"], playbook
-            )
-
-        audit("validation_result", validation, db=db, incident_id=incident.id)
-        audit(
-            "playbook_selected",
-            {"playbook": playbook.name if playbook else None, "action": action},
-            db=db,
-            incident_id=incident.id,
-        )
-        audit(
-            {
-                "manual_run": "action_awaiting_manual_run",
-                "pending_confirmation": "action_pending_confirmation",
-                "blocked": "action_blocked",
-            }[execution["mode"]],
-            execution,
-            db=db,
-            incident_id=incident.id,
-        )
-
-        results.append({"action": action, "validation": validation, "execution": execution})
-
-    # Сохранение результатов интеллектуального анализа (модель Analysis / LLMAnalysis)
-    # Поля по Таблице 3.1 (§3.2 ВКР): описание, тип атаки, достоверность, обоснование, рекомендации
     analysis = Analysis(
         incident_id=incident.id,
         model=settings.ollama_model,
-        prompt=prompt_text,  # реальный текст запроса к LLM (§3.3.4)
+        prompt=prompt_text,
         description=recommendation.get("description") or incident.description,
-        attack_type=recommendation.get("attack_type"),
+        attack_type=recommendation.get("attack_type"),  # advisory per-analysis metadata
         confidence=recommendation.get("confidence"),
         explanation=recommendation.get("explanation") or recommendation.get("reason"),
-        # полный перечень действий сохраняется целиком (§3.4, p:15)
-        recommended_action=recommendation.get("recommended_action"),
-        # полный ответ модели LLM сохраняем в JSON для расследований
-        response_raw={
-            "recommendation": recommendation,
-            "results": results,
-            "initiated_by": initiated_by,  # manual | auto_analysis (stage-12)
-            # совместимость со старым форматом: первый результат
-            "validation": results[0]["validation"],
-            "execution": results[0]["execution"],
-        },
+        recommended_action=None,
+        response_raw={"recommendation": recommendation, "results": [],
+                      "initiated_by": initiated_by, "assessment": assessment,
+                      "auto_decision": decision},
     )
     analysis.updated_at = datetime.now(timezone.utc)
     db.add(analysis)
-    # предполагаемый тип атаки попадает в карточку инцидента (§3.2, p:30)
-    incident.attack_type = recommendation.get("attack_type") or incident.attack_type
     incident.status = "in_progress"
     incident.updated_at = datetime.now(timezone.utc)
+    # Attack type, risk and severity stay with deterministic SIEM rules; no response plan is proposed.
     if initiated_by == "auto_analysis":
-        _automatic_decision(db, incident, analysis, recommendation, results)
-    audit("incident_analyzed", {"initiated_by": initiated_by}, db=db, incident_id=incident.id)
+        audit("incident_auto_close_skipped", {"job_id": job_id, **decision}, db=db, incident_id=incident.id)
+    audit("incident_analyzed", {"initiated_by": initiated_by, "job_id": job_id,
+                                "analysis_source": assessment["source"], "verdict": "Pending"},
+          db=db, incident_id=incident.id)
     db.flush()
 
-    return {
-        "incident_id": incident.id,
-        "analysis_id": analysis.id,
-        "recommendation": recommendation,
-        "results": results,
-        # совместимость с прежним форматом ответа: первый результат
-        "validation": results[0]["validation"],
-        "execution": results[0]["execution"],
-    }
+    return {"incident_id": incident.id, "analysis_id": analysis.id,
+            "recommendation": recommendation, "results": [], "validation": None, "execution": None}

@@ -82,6 +82,10 @@ def match_condition(event: Event, condition: dict) -> bool:
 
 def check_rule_conditions(rule: CorrelationRule, event: Event) -> bool:
     """Проверка всех условий правила корреляции."""
+    # A Wazuh agent startup notice can be context, never rule evidence.
+    raw_rule = (event.raw_data or {}).get("rule") or {}
+    if str(raw_rule.get("id")) == "501" and "ossec" in _event_type_values(event):
+        return False
     conditions = rule.conditions or []
     return all(match_condition(event, cond) for cond in conditions)
 
@@ -192,7 +196,10 @@ def formation_evidence(
     инцидента опирается на всю историю его связанных событий, удовлетворяющих
     условиям исходного правила и совпадающих с первым срабатыванием.
     """
-    qualifying = [e for e in incident.events if check_rule_conditions(rule, e)]
+    qualifying = [
+        e for e in incident.events
+        if e.asset_id == incident.asset_id and check_rule_conditions(rule, e)
+    ]
     if not qualifying:
         return None, []
     if anchor_id is None:
@@ -206,17 +213,58 @@ def formation_evidence(
     ]
 
 
-def create_or_update_incident(db: Session, events, risk_score: int = 0) -> Incident:
-    # инцидент, уже связанный с любым из событий, — один запрос по
-    # ассоциативной таблице (legacy-cleanup: раньше lazy-загрузка
-    # event.incidents на каждое событие и O(n²) скан incident.events)
-    incident = db.scalar(
-        select(Incident)
-        .join(incident_events, Incident.id == incident_events.c.incident_id)
-        .where(incident_events.c.event_id.in_([e.id for e in events]))
-        .order_by(Incident.id)
-        .limit(1)
-    )
+# Only this existing, opt-in rule deliberately adds another rule's event.
+_COMPATIBLE_FORMATIONS = {"brute_force_succeeded": "brute_force_attempts"}
+
+
+def create_or_update_incident(
+    db: Session, events, risk_score: int = 0, *,
+    trigger: Event | None = None, winner: CorrelationRule | None = None,
+) -> Incident:
+    incident = None
+    if trigger is not None and winner is not None:
+        compatible_name = _COMPATIBLE_FORMATIONS.get(winner.name)
+        formation = Incident.rule_id == winner.id
+        if compatible_name:
+            formation = or_(
+                formation,
+                Incident.rule_id.in_(select(CorrelationRule.id).where(
+                    CorrelationRule.name == compatible_name,
+                )),
+            )
+        # Neighboring context is visible, but may not nominate an incident.
+        # For a compatible follow-up, require the same actor IP in addition
+        # to direct formation evidence and the same protected asset.
+        candidates = db.scalars(
+            select(Incident)
+            .join(incident_events)
+            .where(
+                incident_events.c.event_id.in_([e.id for e in events]),
+                Incident.status != "closed",
+                Incident.asset_id == trigger.asset_id,
+                formation,
+            )
+            .order_by((Incident.rule_id == winner.id).desc(), Incident.id)
+        ).unique()
+        event_ids = {event.id for event in events}
+        for candidate in candidates:
+            same_rule = candidate.rule_id == winner.id
+            original = winner if same_rule else db.get(CorrelationRule, candidate.rule_id)
+            if original is None:
+                continue
+            anchor_id = (candidate.severity_factors or {}).get("formation_anchor_event_id")
+            anchor, evidence = formation_evidence(original, candidate, anchor_id)
+            if not anchor or not match_factor_count(anchor, trigger):
+                continue
+            if not any(peer.id in event_ids for peer in evidence):
+                continue
+            if not same_rule and (
+                not trigger.src_ip or anchor.src_ip != trigger.src_ip
+            ):
+                continue
+            incident = candidate
+            break
+
     if incident is not None:
         linked_ids = {e.id for e in incident.events}
         for e in events:
@@ -229,7 +277,7 @@ def create_or_update_incident(db: Session, events, risk_score: int = 0) -> Incid
         )
         return incident
 
-    first = events[0]
+    first = trigger if trigger is not None else events[0]
     rule = (first.raw_data or {}).get("rule") or {}
     asset_id = first.asset_id
     incident = Incident(

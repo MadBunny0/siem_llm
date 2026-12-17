@@ -30,15 +30,15 @@ def auto_analysis(client, engine, monkeypatch, wazuh_mock):
 @pytest.mark.parametrize(
     "verdict,action,status,severity,decision",
     [
-        ("True Positive", "monitor", "in_progress", "medium", "llm_verdict_tp"),
-        ("True Positive", "valid_action", "in_progress", "medium", "llm_verdict_tp"),
+        ("True Positive", "monitor", "in_progress", "low", "independent_authorization_missing"),
+        ("True Positive", "valid_action", "in_progress", "low", "independent_authorization_missing"),
         ("False Positive", "monitor", "in_progress", "low", "independent_authorization_missing"),
         (None, "valid_action", "in_progress", "low", "independent_authorization_missing"),
         ("Pending", "valid_action", "in_progress", "low", "independent_authorization_missing"),
         ("False Positive", "valid_action", "in_progress", "low", "independent_authorization_missing"),
-        ("Pending", "monitor", "in_progress", "low", "verdict_unresolved"),
-        ("Unknown", "monitor", "in_progress", "low", "verdict_unresolved"),
-        (None, "monitor", "in_progress", "low", "verdict_unresolved"),
+        ("Pending", "monitor", "in_progress", "low", "independent_authorization_missing"),
+        ("Unknown", "monitor", "in_progress", "low", "independent_authorization_missing"),
+        (None, "monitor", "in_progress", "low", "independent_authorization_missing"),
         (None, "valid_action, monitor", "in_progress", "low", "independent_authorization_missing"),
     ],
 )
@@ -61,11 +61,11 @@ def test_low_automatic_verdict(
     assert bool(saved.get("auto_closed")) is (status == "closed")
     assert saved["auto_decision"]["reason"] == decision
     assert saved["auto_decision"]["detail"]
-    if severity == "medium":
-        assert detail["severity_factors"]["auto_decision"]["from"] == "low"
-        assert detail["severity_factors"]["auto_decision"]["to"] == "medium"
-        logs = client.get(f"{API}/audit-logs").json()
-        assert any(row["event_type"] == "incident_severity_escalated" and
+    assert saved["recommendation"]["verdict"] == "Pending"
+    assert saved["recommendation"]["recommended_action"] is None
+    assert saved["results"] == []
+    logs = client.get(f"{API}/audit-logs").json()
+    assert not any(row["event_type"] == "incident_severity_escalated" and
                    row["incident_id"] == incident_id for row in logs)
     assert db_session.query(ResponseAction).count() == 0
     assert not auto_analysis.requests

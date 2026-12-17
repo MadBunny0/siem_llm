@@ -42,7 +42,7 @@ def test_model_and_internal_zone_are_not_operator_authorization(
     assert detail["source_zones"][0]["zone_type"] == "internal"
     decision = detail["analyses"][0]["response_raw"]["auto_decision"]
     assert decision["reason"] == "independent_authorization_missing"
-    assert "независимым источником" in decision["detail"]
+    assert "Независим" in decision["detail"] and "оператор" in decision["detail"]
     assert client.patch(path + "/status", json={"status": "closed"}).status_code == 200
     assert client.get(path).json()["status"] == "closed"
     assert db_session.query(ResponseAction).count() == 0
@@ -82,6 +82,7 @@ def test_invalid_provider_response_fails_job_safely(
     logs = client.get(f"{API}/audit-logs").json()
     error = next(log["details"] for log in logs if log["event_type"] == "llm_analysis_failed")
     assert error["reason"] == reason
+    assert error["display_mode"] == "source_evidence_only"
     assert error.get("http_status") == (503 if failure == "transient" else None)
     assert sensitive_fixture not in repr((logs, job))
     assert db_session.query(Analysis).count() == db_session.query(ResponseAction).count() == 0

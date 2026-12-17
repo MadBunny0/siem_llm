@@ -173,7 +173,7 @@ def test_provider_envelopes_reject_missing_invalid_or_truncated_content(openai, 
         extract_provider_content(body, openai=openai)
 
 
-@pytest.mark.parametrize("provider", ["ollama", "openai"])
+@pytest.mark.parametrize("provider", ["openai"])
 @pytest.mark.parametrize("invalid", [False, True])
 def test_chat_requests_preserve_transport_and_validate_both_provider_shapes(monkeypatch, provider, invalid):
     calls = []
@@ -221,20 +221,9 @@ def test_chat_requests_preserve_transport_and_validate_both_provider_shapes(monk
                                         {"role": "user", "content": user}]
     assert args["json"]["model"] == "synthetic-model"
     assert args["json"]["stream"] is False
-    if provider == "openai":
-        assert url == "http://synthetic.invalid/chat/completions"
-        assert args["headers"] == {"Authorization": "Bearer synthetic-test-value"}
-        assert args["json"]["thinking"] == {"type": "disabled"}
-        assert args["json"]["max_tokens"] == llm.settings.ollama_num_predict
-        assert args["json"]["temperature"] == llm.settings.ollama_temperature
-        assert "format" not in args["json"]
-    else:
-        assert url == "http://synthetic.invalid/api/chat"
-        assert "headers" not in args
-        assert args["json"]["format"] == "json"
-        assert args["json"]["keep_alive"] == llm.settings.ollama_keep_alive
-        assert args["json"]["options"] == {
-            "num_ctx": llm.settings.ollama_num_ctx,
-            "num_predict": llm.settings.ollama_num_predict,
-            "temperature": llm.settings.ollama_temperature,
-        }
+    assert url == "http://synthetic.invalid/chat/completions"
+    assert args["headers"] == {"Authorization": "Bearer synthetic-test-value"}
+    assert args["json"]["thinking"] == {"type": "disabled"}
+    assert args["json"]["max_tokens"] == llm.settings.ollama_num_predict
+    assert args["json"]["temperature"] == llm.settings.ollama_temperature
+    assert "format" not in args["json"]
