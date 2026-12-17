@@ -5,7 +5,6 @@ import {
   actionShortLabel,
   analysisFromHistory,
   analysisResults,
-  applyIncidentFilters,
   canConfirmAction,
   canRunAction,
   confPct,
@@ -428,56 +427,6 @@ describe('formatPlaybookSteps — «команды» действия на ру�
     expect(formatPlaybookSteps([{ action: 'block_ip' }, null, '']).length).toBe(1);
   });
 });
-
-describe('applyIncidentFilters — мультиселект-фильтры ленты инцидентов', () => {
-  // 2 critical (разное время), 1 high, 1 medium — статусы new/new/in_progress/closed.
-  const incidents = [
-    { id: 1, title: 'Brute force SSH', description: 'Перебор пароля', severity: 'critical', status: 'new', created_at: '2026-11-04T10:00:00Z' },
-    { id: 2, title: 'Malware on host', description: 'Вредоносный файл', severity: 'high', status: 'in_progress', created_at: '2026-11-04T11:00:00Z' },
-    { id: 3, title: 'Port scan', description: 'Сканирование портов', severity: 'medium', status: 'closed', created_at: '2026-11-04T09:00:00Z' },
-    { id: 4, title: 'Brute force RDP', description: 'Перебор пароля RDP', severity: 'critical', status: 'new', created_at: '2026-11-04T12:00:00Z' },
-  ];
-  const ids = list => list.map(i => i.id);
-
-  it('обе группы пусты → видно всё, сортировка не сломана (severity desc, затем created_at desc)', () => {
-    expect(ids(applyIncidentFilters(incidents, {}))).toEqual([4, 1, 2, 3]);
-    expect(ids(applyIncidentFilters(incidents, { statuses: [], severities: [], search: '' }))).toEqual([4, 1, 2, 3]);
-    // исходный массив не мутируется сортировкой
-    expect(ids(incidents)).toEqual([1, 2, 3, 4]);
-  });
-
-  it('только статусы: несколько выбранных, критичность не фильтруется', () => {
-    expect(ids(applyIncidentFilters(incidents, { statuses: ['new'] }))).toEqual([4, 1]);
-    expect(ids(applyIncidentFilters(incidents, { statuses: ['new', 'closed'] }))).toEqual([4, 1, 3]);
-  });
-
-  it('только критичности: несколько выбранных, статус не фильтруется', () => {
-    expect(ids(applyIncidentFilters(incidents, { severities: ['high', 'medium'] }))).toEqual([2, 3]);
-  });
-
-  it('обе группы вместе → пересечение (AND)', () => {
-    expect(ids(applyIncidentFilters(incidents, { statuses: ['new'], severities: ['critical'] }))).toEqual([4, 1]);
-    // пересечение пустое: in_progress есть только у high
-    expect(applyIncidentFilters(incidents, { statuses: ['in_progress'], severities: ['critical'] })).toEqual([]);
-  });
-
-  it('поиск: подстрока по id/title/description без учёта регистра', () => {
-    expect(ids(applyIncidentFilters(incidents, { search: 'brute' }))).toEqual([4, 1]);
-    expect(ids(applyIncidentFilters(incidents, { search: 'ПЕРЕБОР' }))).toEqual([4, 1]);
-    expect(ids(applyIncidentFilters(incidents, { search: '3' }))).toEqual([3]);
-    expect(applyIncidentFilters(incidents, { search: 'нет такого' })).toEqual([]);
-  });
-
-  it('фильтры и поиск сочетаются', () => {
-    expect(ids(applyIncidentFilters(incidents, { statuses: ['new'], severities: ['critical'], search: 'rdp' }))).toEqual([4]);
-  });
-
-  it('не-массив/undefined → пустой список', () => {
-    expect(applyIncidentFilters(null, {})).toEqual([]);
-    expect(applyIncidentFilters(undefined)).toEqual([]);
-  });
-});
-
 
 /* ==================== Stage 17: тактики MITRE ATT&CK (матрица критичности) ==================== */
 

@@ -17,7 +17,7 @@ export const TABS = [
 export const TAB_META = {
   incidents: { eyebrow: 'ЦЕНТР МОНИТОРИНГА', title: 'Инциденты информационной безопасности' },
   analyses: { eyebrow: 'LLM-АНАЛИТИКА', title: 'История анализов' },
-  notifications: { eyebrow: 'КАНАЛЫ ОПОВЕЩЕНИЙ', title: 'Уведомления' },
+  notifications: { eyebrow: 'ИСТОРИЯ', title: 'История уведомлений' },
   audit: { eyebrow: 'ЖУРНАЛ ДЕЙСТВИЙ', title: 'Аудит' },
   rules: { eyebrow: 'КОРРЕЛЯЦИЯ СОБЫТИЙ', title: 'Правила корреляции' },
   playbooks: { eyebrow: 'АВТОМАТИЗАЦИЯ РЕАГИРОВАНИЯ', title: 'Playbooks' },

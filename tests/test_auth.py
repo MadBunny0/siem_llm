@@ -237,7 +237,7 @@ def test_incident_ownership(client, db_session, monkeypatch):
         return {"description": "d", "attack_type": "brute_force", "confidence": 0.9,
                 "explanation": "e", "recommended_action": "monitor"}
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
 
     # инцидент создаётся свободным (аналитик не назначен)
     client.post(f"{API}/ingest/wazuh", json={
@@ -424,7 +424,7 @@ def test_playbook_description_in_results(client, db_session, engine, monkeypatch
         return {"description": "d", "attack_type": "brute_force", "confidence": 0.9,
                 "explanation": "e", "recommended_action": "block_ip"}
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
     admin_token = login(client, "soc_lead", "soclead123").json()["access_token"]
 
     client.post(f"{API}/ingest/wazuh", json={

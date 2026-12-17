@@ -104,3 +104,14 @@ def client(engine, monkeypatch):
     app.dependency_overrides[get_db] = override_get_db
     yield TestClient(app)
     app.dependency_overrides.clear()
+
+
+async def run_analysis_fixture(incident_id):
+    """Run the actual decision flow with a fixture session, bypassing only the queue."""
+    from app.db import SessionLocal
+    from app.models import Incident
+    from app.services.auto_analysis import _run_incident_analysis
+
+    with SessionLocal() as db:
+        await _run_incident_analysis(db, db.get(Incident, incident_id), initiated_by="auto_analysis")
+        db.commit()

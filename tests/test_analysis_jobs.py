@@ -42,7 +42,7 @@ def _fake_model(monkeypatch, engine):
             "verdict": "Pending", "recommended_action": "monitor",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake)
     monkeypatch.setattr("app.db.SessionLocal", sessionmaker(bind=engine))
     return calls
 

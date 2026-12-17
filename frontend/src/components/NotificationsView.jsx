@@ -1,4 +1,4 @@
-// Вкладка «Уведомления»: отправленные оповещения (read-only).
+// История записей, без подтверждения доставки или отправки новых сообщений.
 // Вынесено из main.jsx (stage-19-legacy-cleanup); загрузка — общий хук
 // useListResource (legacy-cleanup).
 
@@ -17,8 +17,8 @@ export default function NotificationsView() {
     <div className="panel tab-panel">
       <div className="panel-head">
         <div>
-          <h2>Уведомления</h2>
-          <p>Сообщения, отправленные по инцидентам через каналы оповещения</p>
+          <h2>История уведомлений</h2>
+          <p>Сохранённые записи. Автоматическая отправка не настроена.</p>
         </div>
         <button className="ghost" onClick={load} disabled={loading}>{loading ? <><span className="spinner spinner-dark"></span> Обновление...</> : '↻ Обновить'}</button>
       </div>
@@ -28,8 +28,8 @@ export default function NotificationsView() {
       ) : items.length === 0 ? (
         <div className="empty">
           <div className="empty-icon">✉</div>
-          <h3>Уведомлений пока нет</h3>
-          <p>Уведомления появляются после анализа инцидентов и срабатывания playbooks.</p>
+          <h3>Нет сохранённых записей</h3>
+          <p>Здесь отображается история, если записи были созданы раньше.</p>
         </div>
       ) : (
         <div className="table-wrap">
@@ -39,7 +39,7 @@ export default function NotificationsView() {
                 <th>Тип события</th>
                 <th>Получатель</th>
                 <th>Канал</th>
-                <th>Статус</th>
+                <th>Статус в журнале</th>
                 <th>Инцидент</th>
                 <th className="nowrap">Дата</th>
               </tr>

@@ -30,7 +30,6 @@ from app.services.correlation import (
 )
 from app.services.criticality import MITRE_TACTIC_SEVERITY, derive_severity_detail
 from app.services.normalization import normalize_wazuh
-from app.services.notification import notify_analyst
 from app.services.risk import calculate_risk_detail, score_to_severity
 
 
@@ -136,14 +135,6 @@ def ingest_alert(db: Session, alert_payload: dict, *, commit: bool = True) -> tu
         db.commit()
     else:
         db.flush()
-    db.refresh(incident)
-
-    # 5. Уведомление специалистов по ИБ о новом инциденте (§3.4)
-    notify_analyst(db, incident, "incident_created")
-    if commit:
-        db.commit()
-    else:
-        db.flush()
 
     result = {
         "event_id": event.id,
@@ -155,7 +146,7 @@ def ingest_alert(db: Session, alert_payload: dict, *, commit: bool = True) -> tu
         "rule": rule.name,
     }
 
-    # 6. Инциденты из auto_analysis_levels передаются в LLM без задержек (§3.3.3, p:80) —
+    # 5. Инциденты из auto_analysis_levels передаются в LLM без задержек (§3.3.3, p:80) —
     # в фоне (stage-12): приём события не блокируется CPU-инференсом модели.
     # Признак возвращается явно (stage-19): вызавший ставит BackgroundTasks
     should_auto_analyze = bool(

@@ -7,11 +7,11 @@
 - Wazuh Manager API подменяется фейком на httpx.MockTransport (общий с
   test_execution.py) — реакции execute-action/confirm-action проходят
   весь реальный конвейер доставки AR-команды без сети;
-- app.api.routes.analyze_incident подменяется фейковой async-функцией;
+- app.services.auto_analysis.analyze_incident подменяется фейковой async-функцией;
 - get_current_user подменяется фейковым админом (механика JWT тестируется
   отдельно в test_auth.py);
 - app.db.SessionLocal подменяется сессией тестовой БД — фоновые задачи
-  (run_auto_analysis: автоанализ и ручной POST /analyze, stage-18) пишут
+  (очередь: автоанализ и ручной POST /analyze, stage-18) пишут
   в ту же базу.
 """
 
@@ -237,7 +237,7 @@ def test_analyze_incident_success(client, db_session, engine, monkeypatch):
             "recommended_action": "monitor",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
     # фоновая задача создаёт свою сессию — направляем её в тестовую БД
     monkeypatch.setattr("app.db.SessionLocal", sessionmaker(bind=engine))
 
@@ -321,7 +321,7 @@ def test_analysis_context_curated_ecs_and_events_total(client, db_session, engin
             "recommended_action": "monitor",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
     # фоновая задача создаёт свою сессию — направляем её в тестовую БД
     monkeypatch.setattr("app.db.SessionLocal", sessionmaker(bind=engine))
 
@@ -380,7 +380,7 @@ def test_manual_playbook_execution_for_high(client, db_session, engine, monkeypa
             "recommended_action": "collect_evidence",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
     monkeypatch.setattr("app.db.SessionLocal", sessionmaker(bind=engine))
 
     resp = client.post(f"{API}/incidents/{incident_id}/analyze")
@@ -426,7 +426,7 @@ def test_analyze_incident_llm_unavailable(client, db_session, engine, monkeypatc
     async def failing_analyze(context):
         raise RuntimeError("connection refused")
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", failing_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", failing_analyze)
     monkeypatch.setattr("app.db.SessionLocal", sessionmaker(bind=engine))
 
     missing = client.post(f"{API}/incidents/99999/analyze")
@@ -485,7 +485,7 @@ def test_confirm_action_after_saved_analysis(client, db_session, engine, monkeyp
             "recommended_action": "block_ip",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
 
     # ручной анализ (stage-18 — в фоне): block_ip на критическом активе
     # отложен до подтверждения администратора
@@ -655,7 +655,7 @@ def test_analyze_multiple_actions(client, db_session, engine, monkeypatch):
             "recommended_action": "monitor, collect_evidence",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
     monkeypatch.setattr("app.db.SessionLocal", sessionmaker(bind=engine))
 
     resp = client.post(f"{API}/incidents/{incident_id}/analyze")
@@ -702,7 +702,7 @@ def test_planned_mode_default_low(client, db_session, monkeypatch):
             "recommended_action": "monitor",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
 
     # high (level 10 → числовая модель 70) — не анализируется
     high_alert = make_alert(data={"srcip": "192.0.2.11", "dstuser": "u_high"})
@@ -759,7 +759,7 @@ def test_planned_mode_levels_include_high(client, db_session, engine, monkeypatc
             "recommended_action": "monitor",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
 
     resp = client.post(f"{API}/ingest/wazuh", json=make_alert())
     data = resp.json()
@@ -818,7 +818,7 @@ def test_auto_analysis_closes_low_incident(client, db_session, engine, monkeypat
             "verdict": "False Positive",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
 
     resp = client.post(f"{API}/ingest/wazuh", json=_low_alert())
     assert resp.status_code == 200
@@ -842,19 +842,15 @@ def test_auto_analysis_closes_low_incident(client, db_session, engine, monkeypat
     assert entry["details"]["initiated_by"] == "auto_close"
     assert entry["details"]["severity"] == "low"
 
-    # уведомление о автозакрытии
-    notes = client.get(f"{API}/notifications").json()
-    assert any(
-        n["event_type"] == "incident_auto_closed" and n["incident_id"] == incident_id
-        for n in notes
-    )
+    # Без настроенного транспорта в истории не появляются фиктивные отправки.
+    assert client.get(f"{API}/notifications").json() == []
 
 
 def test_auto_analysis_escalates_low_on_tp(client, db_session, engine, monkeypatch):
     """Эскалация критичности (фидбек заказчика 2026-11-18): low-инцидент с
     вердиктом LLM «True Positive» НЕ закрывается автоматически — severity
     поднимается на один уровень (low→medium, меняется только критичность),
-    в аудит пишется incident_severity_escalated, аналитику — уведомление."""
+    в аудит пишется incident_severity_escalated."""
     from sqlalchemy.orm import sessionmaker
 
     from app.models import Analysis
@@ -873,7 +869,7 @@ def test_auto_analysis_escalates_low_on_tp(client, db_session, engine, monkeypat
             "verdict": "True Positive",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
 
     resp = client.post(f"{API}/ingest/wazuh", json=_low_alert())
     data = resp.json()
@@ -896,11 +892,7 @@ def test_auto_analysis_escalates_low_on_tp(client, db_session, engine, monkeypat
     assert entry["details"]["from"] == "low"
     assert entry["details"]["to"] == "medium"
 
-    notes = client.get(f"{API}/notifications").json()
-    assert any(
-        n["event_type"] == "incident_severity_escalated" and n["incident_id"] == incident_id
-        for n in notes
-    )
+    assert client.get(f"{API}/notifications").json() == []
 
 
 def test_auto_close_leaves_pending_verdict_open(client, db_session, engine, monkeypatch):
@@ -921,7 +913,7 @@ def test_auto_close_leaves_pending_verdict_open(client, db_session, engine, monk
             "verdict": "Pending",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
 
     resp = client.post(f"{API}/ingest/wazuh", json=_low_alert())
     data = resp.json()
@@ -1016,7 +1008,7 @@ def test_auto_close_skipped_on_pending_confirmation(client, db_session, engine, 
 
     from sqlalchemy.orm import sessionmaker
 
-    from app.api.routes import run_auto_analysis
+    from tests.conftest import run_analysis_fixture
     from app.models import Analysis, Asset, Incident, Playbook, ValidationPolicy
 
     _seed_low_rule(db_session)
@@ -1055,10 +1047,10 @@ def test_auto_close_skipped_on_pending_confirmation(client, db_session, engine, 
             "recommended_action": "block_ip",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
 
     # фоновая задача автоанализа запускается напрямую (как из BackgroundTasks)
-    asyncio.run(run_auto_analysis(incident_id))
+    asyncio.run(run_analysis_fixture(incident_id))
 
     detail = client.get(f"{API}/incidents/{incident_id}").json()
     assert detail["status"] == "in_progress"  # НЕ closed
@@ -1087,7 +1079,7 @@ def test_auto_close_skipped_on_assigned_analyst(client, db_session, engine, monk
 
     from sqlalchemy.orm import sessionmaker
 
-    from app.api.routes import run_auto_analysis
+    from tests.conftest import run_analysis_fixture
     from app.models import Incident, User
 
     _seed_low_rule(db_session)
@@ -1104,7 +1096,7 @@ def test_auto_close_skipped_on_assigned_analyst(client, db_session, engine, monk
             "verdict": "False Positive",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
 
     data = client.post(f"{API}/ingest/wazuh", json=_low_alert()).json()
     incident_id = data["incident_id"]
@@ -1115,7 +1107,7 @@ def test_auto_close_skipped_on_assigned_analyst(client, db_session, engine, monk
     db_session.commit()
 
     # фоновая задача автоанализа запускается напрямую (как из BackgroundTasks)
-    asyncio.run(run_auto_analysis(incident_id))
+    asyncio.run(run_analysis_fixture(incident_id))
 
     detail = client.get(f"{API}/incidents/{incident_id}").json()
     assert detail["status"] == "in_progress"  # анализ прошёл, закрытия нет
@@ -1149,7 +1141,7 @@ def test_auto_close_disabled_by_empty_levels(client, db_session, engine, monkeyp
             "verdict": "False Positive",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
 
     resp = client.post(f"{API}/ingest/wazuh", json=_low_alert())
     data = resp.json()
@@ -1185,7 +1177,7 @@ def test_auto_pipeline_low_blocked_action_without_verdict_stays_open(client, db_
             "recommended_action": "block_ip",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
 
     resp = client.post(f"{API}/ingest/wazuh", json=_low_alert())
     assert resp.status_code == 200
@@ -1229,7 +1221,7 @@ def test_manual_analysis_does_not_auto_close(client, db_session, engine, monkeyp
             "verdict": "False Positive",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
 
     resp = client.post(f"{API}/ingest/wazuh", json=_low_alert())
     incident_id = resp.json()["incident_id"]
@@ -1725,7 +1717,7 @@ def test_closed_incident_allows_only_reopen(client, db_session, engine, monkeypa
             "recommended_action": "monitor",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
     monkeypatch.setattr("app.db.SessionLocal", sessionmaker(bind=engine))
     resp = client.post(f"{base}/analyze")
     assert resp.status_code == 200
@@ -1800,7 +1792,7 @@ def test_analysis_context_includes_source_zones(client, db_session, engine, monk
             "recommended_action": "valid_action",
         }
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_analyze)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_analyze)
     monkeypatch.setattr("app.db.SessionLocal", session_test)
     client.post(f"{API}/incidents/{incident_id}/analyze")
 
@@ -1839,3 +1831,14 @@ def test_low_incident_recon_rule(client, db_session):
     assert body["correlated"] is True
     assert body["rule"] == "recon_rule_test"
     assert body["severity"] == "low"
+
+
+def test_notification_history_remains_accessible(client, db_session):
+    from app.models import Notification
+
+    row = Notification(event_type="historical_sample", recipient="synthetic", channel="email",
+                       message="Historical record", status="sent")
+    db_session.add(row)
+    db_session.commit()
+    assert any(note["event_type"] == "historical_sample"
+               for note in client.get(f"{API}/notifications").json())

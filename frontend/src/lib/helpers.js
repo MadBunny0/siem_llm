@@ -1,7 +1,6 @@
 // Чистые хелперы UI (stage-13) — вынесены из main.jsx для тестируемости.
 // Никакого React и обращений к DOM/localStorage — только функции над данными.
 
-const severityOrder = { critical: 4, high: 3, medium: 2, low: 1 };
 
 // Названия статусов таски (фидбек заказчика 2026-11-18): англоязычные
 // OPEN / IN PROGRESS / CLOSED; значения в API/БД не менялись
@@ -310,22 +309,6 @@ export function detailToMessage(detail, fallback) {
 
 // Русские подписи критичности — для чипов мультиселект-фильтра инцидентов.
 export const SEVERITY_LABELS = { critical: 'Критический', high: 'Высокий', medium: 'Средний', low: 'Низкий' };
-
-// Мультиселект-фильтр ленты инцидентов. statuses/severities — массивы выбранных
-// чипов (пустой массив = показывать все значения этой группы); группы сочетаются
-// через AND. Поиск — подстрока по id/title/description без учёта регистра.
-// Сортировка прежняя: severityOrder по убыванию, затем created_at по убыванию.
-export function applyIncidentFilters(incidents, { statuses, severities, search } = {}) {
-  const statusSet = new Set(statuses || []);
-  const severitySet = new Set(severities || []);
-  const needle = (search || '').toLowerCase();
-  return (Array.isArray(incidents) ? incidents : [])
-    .filter(incident => !statusSet.size || statusSet.has(incident.status))
-    .filter(incident => !severitySet.size || severitySet.has(incident.severity))
-    .filter(incident => !needle || `${incident.id} ${incident.title} ${incident.description}`.toLowerCase().includes(needle))
-    .sort((a, b) => (severityOrder[b.severity] - severityOrder[a.severity]) ||
-      (new Date(b.created_at) - new Date(a.created_at)));
-}
 
 /* ==================== Stage 17: тактики MITRE ATT&CK (матрица критичности) ==================== */
 

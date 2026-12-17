@@ -48,7 +48,7 @@ def test_low_automatic_verdict(
     async def fake_llm(context):
         return recommendation(verdict, action)
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_llm)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_llm)
     response = client.post(f"{API}/ingest/wazuh", json=_low_alert())
     assert response.status_code == 200
     incident_id = response.json()["incident_id"]
@@ -74,7 +74,7 @@ def test_true_positive_never_lowers_existing_severity(
     db_session, auto_analysis, monkeypatch, severity,
 ):
     import asyncio
-    from app.services.auto_analysis import run_auto_analysis
+    from tests.conftest import run_analysis_fixture
 
     incident = Incident(title="Synthetic", description="Synthetic", severity=severity)
     db_session.add(incident)
@@ -85,8 +85,8 @@ def test_true_positive_never_lowers_existing_severity(
     async def fake_llm(context):
         return recommendation("True Positive", "monitor")
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_llm)
-    asyncio.run(run_auto_analysis(incident_id))
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_llm)
+    asyncio.run(run_analysis_fixture(incident_id))
     db_session.expire_all()
     saved = db_session.get(Incident, incident_id)
     assert saved.severity == severity
@@ -100,7 +100,7 @@ def test_operator_change_during_inference_wins(
     client, db_session, auto_analysis, monkeypatch, transitions,
 ):
     import asyncio
-    from app.services.auto_analysis import run_auto_analysis
+    from tests.conftest import run_analysis_fixture
 
     incident = Incident(
         title="Synthetic", description="Synthetic", severity="low", status="in_progress",
@@ -120,8 +120,8 @@ def test_operator_change_during_inference_wins(
             assert changed.status_code == 200
         return recommendation("True Positive", "monitor")
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake_llm)
-    asyncio.run(run_auto_analysis(incident_id))
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", fake_llm)
+    asyncio.run(run_analysis_fixture(incident_id))
     db_session.expire_all()
     current = db_session.get(Incident, incident_id)
     assert current.updated_at != old_epoch
@@ -152,7 +152,7 @@ def test_stale_queued_epoch_skips_without_inference(client, db_session, engine, 
     async def unexpected_llm(context):
         pytest.fail("stale epoch must not start inference")
 
-    monkeypatch.setattr("app.api.routes.analyze_incident", unexpected_llm)
+    monkeypatch.setattr("app.services.auto_analysis.analyze_incident", unexpected_llm)
     with Session(engine) as worker:
         result = asyncio.run(_run_incident_analysis(
             worker, worker.get(Incident, incident_id), initiated_by="auto_analysis",

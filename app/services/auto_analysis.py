@@ -1,17 +1,4 @@
-"""Оркестрация интеллектуального анализа инцидента (§3.3.4 + §3.4) — вынесена
-из app/api/routes.py (stage-19).
-
-Контекст → Ollama → Decision Validation Engine → playbook → аудит.
-run_auto_analysis — фоновая точка входа (BackgroundTasks из ingest и
-POST /incidents/{id}/analyze); _run_incident_analysis — сам конвейер анализа;
-_automatic_decision — автозакрытие low-инцидентов (stage-17).
-
-Stage-18 (фидбек): автоанализ и автоконвейер реагирования — только для low
-(AUTO_ANALYSIS_LEVELS); critical/high/medium обрабатывает оператор. Ручной
-POST /incidents/{id}/analyze выполняется в фоне (ответ scheduled) — синхронный
-CPU-инференс упирался в таймаут nginx (504); инференс LLM сериализуется
-(LLM_INFERENCE_LOCK) — пачка анализов не душит модель.
-"""
+"""Analysis-only flow: evidence, LLM, validation and a transactional incident verdict."""
 
 from datetime import datetime, timezone
 
@@ -22,56 +9,9 @@ from app.api.common import _not_executed, _validate_with_playbook
 from app.config import settings
 from app.models import Analysis, Incident
 from app.services.audit import audit
-from app.services.llm import render_full_prompt
+from app.services.llm import analyze_incident, render_full_prompt
 from app.services.network_zones import resolve_source_zones
-from app.services.notification import notify_analyst
 from app.services.response_plans import lock_incident
-
-
-async def analyze_incident(context: dict) -> dict:
-    """Делегат LLM-анализа через модуль-агрегатор app.api.routes (stage-19).
-
-    Тесты подменяют зависимость именно на агрегаторе:
-    monkeypatch.setattr("app.api.routes.analyze_incident", fake) — поэтому
-    ссылка резолвится в момент вызова, а не при импорте модуля (from-import
-    сохранил бы копию ссылки, сделанную до подмены). Импорт внутри функции
-    заодно исключает цикл импорта services → api.
-    """
-    import app.api.routes as routes
-
-    return await routes.analyze_incident(context)
-
-
-async def run_auto_analysis(incident_id: int, initiated_by: str = "auto_analysis") -> None:
-    """Фоновый LLM-анализ инцидента (stage-12): собственная сессия БД, после ответа API.
-
-    Запускается и автоконвейером (ingest — initiated_by="auto_analysis"),
-    и ручным POST /incidents/{id}/analyze (stage-18: анализ выполняется в фоне,
-    чтобы синхронный CPU-инференс не упирался в таймаут nginx). Автозакрытие
-    (_automatic_decision, stage-17) — только для автоконвейера: ручной анализ
-    никогда не закрывает инцидент автоматически.
-    """
-    from app.db import SessionLocal
-    import logging
-
-    logger = logging.getLogger("auto_analysis")
-    db = SessionLocal()
-    try:
-        incident = db.get(Incident, incident_id)
-        if incident is None:
-            logger.warning("auto_analysis: incident %s not found", incident_id)
-            return
-        result = await _run_incident_analysis(db, incident, initiated_by=initiated_by)
-        db.commit()
-        if result.get("skipped"):
-            logger.info("auto_analysis: incident %s skipped: %s", incident_id, result["skipped"])
-        elif "error" not in result:
-            logger.info("auto_analysis: incident %s analyzed", incident_id)
-    except Exception as exc:  # фон не должен ронять приложение
-        db.rollback()
-        logger.error("auto_analysis failed for incident %s: %s", incident_id, exc)
-    finally:
-        db.close()
 
 
 def _levels(setting_value: str) -> set[str]:
@@ -127,7 +67,6 @@ def _automatic_decision(
                 {**decision, "initiated_by": "auto_close_check", "risk_score": incident.risk_score},
                 db=db, incident_id=incident.id,
             )
-            notify_analyst(db, incident, "incident_severity_escalated")
         else:
             record_decision("kept_open", "llm_verdict_tp",
                             "Вердикт автоанализа True Positive. Нужна проверка оператора.", verdict=verdict)
@@ -169,7 +108,6 @@ def _automatic_decision(
     audit("incident_auto_closed",
           {**decision, "initiated_by": "auto_close", "severity": incident.severity,
            "risk_score": incident.risk_score}, db=db, incident_id=incident.id)
-    notify_analyst(db, incident, "incident_auto_closed")
 
 
 # Ограничение объёма ECS-контекста: маленькой локальной модели (qwen2.5:3b)
@@ -375,7 +313,6 @@ async def _run_incident_analysis(
     # Decision Validation Engine (§3.4) для каждого действия:
     # политика уровня риска (из БД) + playbook + актив
     results: list[dict] = []
-    pending_any = False
     for action in action_list:
         playbook, validation = _validate_with_playbook(db, incident, action)
 
@@ -384,7 +321,6 @@ async def _run_incident_analysis(
             execution = _not_executed(
                 "pending_confirmation", validation["action"], validation["reason"], playbook
             )
-            pending_any = True
         elif not validation["approved"]:
             # DVE заблокировал действие (заменил на monitor): ничего не
             # исполняем (stage-18, фидбек). Оператор видит блокировку и причину
@@ -406,22 +342,17 @@ async def _run_incident_analysis(
             incident_id=incident.id,
         )
         audit(
-            # действие ещё не исполнено — ждёт ручного запуска оператором
-            "action_awaiting_manual_run"
-            if execution.get("mode") == "manual_run"
-            else "action_executed",
+            {
+                "manual_run": "action_awaiting_manual_run",
+                "pending_confirmation": "action_pending_confirmation",
+                "blocked": "action_blocked",
+            }[execution["mode"]],
             execution,
             db=db,
             incident_id=incident.id,
         )
 
         results.append({"action": action, "validation": validation, "execution": execution})
-
-    response_transaction = db.get_transaction()
-    if pending_any:
-        notify_analyst(db, incident, "action_pending_confirmation")
-        if db.get_transaction() is not response_transaction:
-            raise RuntimeError("Notification preparation invalidated the analysis transaction")
 
     # Сохранение результатов интеллектуального анализа (модель Analysis / LLMAnalysis)
     # Поля по Таблице 3.1 (§3.2 ВКР): описание, тип атаки, достоверность, обоснование, рекомендации
@@ -453,11 +384,7 @@ async def _run_incident_analysis(
     incident.updated_at = datetime.now(timezone.utc)
     if initiated_by == "auto_analysis":
         _automatic_decision(db, incident, analysis, recommendation, results)
-        if db.get_transaction() is not response_transaction:
-            raise RuntimeError("Automatic decision invalidated the analysis transaction")
-    notify_analyst(db, incident, "incident_analyzed")
-    if db.get_transaction() is not response_transaction:
-        raise RuntimeError("Notification preparation invalidated the analysis transaction")
+    audit("incident_analyzed", {"initiated_by": initiated_by}, db=db, incident_id=incident.id)
     db.flush()
 
     return {
