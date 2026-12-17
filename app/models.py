@@ -132,6 +132,43 @@ class Analysis(Base):
     response_raw: Mapped[dict | None] = mapped_column(JSON)
 
 
+class AnalysisJob(Base):
+    __tablename__ = "analysis_jobs"
+    __table_args__ = (
+        Index("ix_analysis_jobs_state_id", "state", "id"),
+        Index("ix_analysis_jobs_incident_id", "incident_id"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), nullable=False)
+    initiated_by: Mapped[str] = mapped_column(String(30), nullable=False)
+    state: Mapped[str] = mapped_column(String(20), default="queued", nullable=False)
+    request_key: Mapped[str | None] = mapped_column(String(64), unique=True)
+    incident_status: Mapped[str] = mapped_column(String(30), nullable=False)
+    incident_updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    analysis_id: Mapped[int | None] = mapped_column(ForeignKey("analyses.id"))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_token: Mapped[str | None] = mapped_column(String(32))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+
+
+class AnalysisRequest(Base):
+    __tablename__ = "analysis_requests"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("analysis_jobs.id"), nullable=False)
+
+
+class IngestReceipt(Base):
+    __tablename__ = "ingest_receipts"
+    key: Mapped[str] = mapped_column(String(70), primary_key=True)
+    payload_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    result: Mapped[dict | None] = mapped_column(JSON)
+
+
 # ---------------------------------------------------------------------------
 # Сущность Asset — защищаемые активы корпоративной информационной системы
 # ---------------------------------------------------------------------------

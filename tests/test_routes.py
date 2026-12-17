@@ -206,6 +206,15 @@ def test_patch_incident_status(client, db_session):
     assert missing.status_code == 404
 
 
+def assert_scheduled_analysis(data: dict, severity: str | None = None) -> None:
+    analysis = data["analysis"]
+    assert analysis["scheduled"] is True
+    assert isinstance(analysis["job_id"], int) and analysis["job_id"] > 0
+    assert analysis["state"] == "queued"
+    if severity is not None:
+        assert analysis["severity"] == severity
+
+
 def test_analyze_incident_success(client, db_session, engine, monkeypatch):
     """POST /api/v1/incidents/{id}/analyze — анализ уходит в ФОН (stage-18):
     ответ мгновенный (scheduled), фоновая задача доводит до Analysis с
@@ -234,7 +243,9 @@ def test_analyze_incident_success(client, db_session, engine, monkeypatch):
 
     resp = client.post(f"{API}/incidents/{incident_id}/analyze")
     assert resp.status_code == 200
-    assert resp.json() == {"incident_id": incident_id, "analysis": {"scheduled": True}}
+    assert resp.json()["incident_id"] == incident_id
+    assert_scheduled_analysis(resp.json())
+    assert resp.json()["job_id"] == resp.json()["analysis"]["job_id"]
 
     # TestClient выполняет фоновые задачи сразу после ответа — анализ в БД
     analyses = db_session.query(Analysis).filter_by(incident_id=incident_id).all()
@@ -295,8 +306,8 @@ def test_analysis_context_curated_ecs_and_events_total(client, db_session, engin
     alert["decoder"] = {"name": "sshd"}
     alert["location"] = "/var/log/auth.log"
     incident_id = None
-    for _ in range(2):
-        incident_id = client.post(f"{API}/ingest/wazuh", json=alert).json()["incident_id"]
+    for n in range(2):
+        incident_id = client.post(f"{API}/ingest/wazuh", json={**alert, "id": f"synthetic-{n}"}).json()["incident_id"]
 
     captured = {}
 
@@ -374,7 +385,7 @@ def test_manual_playbook_execution_for_high(client, db_session, engine, monkeypa
 
     resp = client.post(f"{API}/incidents/{incident_id}/analyze")
     assert resp.status_code == 200
-    assert resp.json()["analysis"] == {"scheduled": True}
+    assert_scheduled_analysis(resp.json())
 
     raw = db_session.query(Analysis).filter_by(incident_id=incident_id).one().response_raw
     assert raw["results"][0]["execution"]["mode"] == "manual_run"
@@ -423,7 +434,7 @@ def test_analyze_incident_llm_unavailable(client, db_session, engine, monkeypatc
 
     resp = client.post(f"{API}/incidents/{incident_id}/analyze")
     assert resp.status_code == 200
-    assert resp.json()["analysis"] == {"scheduled": True}
+    assert_scheduled_analysis(resp.json())
 
     # фоновая задача отработала: анализа нет (LLM недоступен), ошибка — в аудите
     assert db_session.query(Analysis).filter_by(incident_id=incident_id).count() == 0
@@ -480,7 +491,7 @@ def test_confirm_action_after_saved_analysis(client, db_session, engine, monkeyp
     # отложен до подтверждения администратора
     resp = client.post(f"{API}/incidents/{incident_id}/analyze")
     assert resp.status_code == 200
-    assert resp.json()["analysis"] == {"scheduled": True}
+    assert_scheduled_analysis(resp.json())
     raw = db_session.query(Analysis).filter_by(incident_id=incident_id).one().response_raw
     assert raw["results"][0]["execution"]["mode"] == "pending_confirmation"
 
@@ -649,7 +660,7 @@ def test_analyze_multiple_actions(client, db_session, engine, monkeypatch):
 
     resp = client.post(f"{API}/incidents/{incident_id}/analyze")
     assert resp.status_code == 200
-    assert resp.json()["analysis"] == {"scheduled": True}
+    assert_scheduled_analysis(resp.json())
 
     # TestClient выполнил фоновую задачу после ответа — проверяем БД
     raw = db_session.query(Analysis).filter_by(incident_id=incident_id).one().response_raw
@@ -753,7 +764,7 @@ def test_planned_mode_levels_include_high(client, db_session, engine, monkeypatc
     resp = client.post(f"{API}/ingest/wazuh", json=make_alert())
     data = resp.json()
     assert data["severity"] == "high"
-    assert data["analysis"] == {"scheduled": True, "severity": "high"}
+    assert_scheduled_analysis(data, "high")
     # TestClient выполняет фоновые задачи синхронно после ответа:
     # анализ должен появиться в общей статистике с признаком auto
     analyses = db_session.query(Analysis).all()
@@ -813,7 +824,7 @@ def test_auto_analysis_closes_low_incident(client, db_session, engine, monkeypat
     assert resp.status_code == 200
     data = resp.json()
     assert data["severity"] == "low"
-    assert data["analysis"] == {"scheduled": True, "severity": "low"}
+    assert_scheduled_analysis(data, "low")
 
     incident_id = data["incident_id"]
     detail = client.get(f"{API}/incidents/{incident_id}").json()
@@ -1142,7 +1153,7 @@ def test_auto_close_disabled_by_empty_levels(client, db_session, engine, monkeyp
 
     resp = client.post(f"{API}/ingest/wazuh", json=_low_alert())
     data = resp.json()
-    assert data["analysis"] == {"scheduled": True, "severity": "low"}
+    assert_scheduled_analysis(data, "low")
 
     detail = client.get(f"{API}/incidents/{data['incident_id']}").json()
     assert detail["status"] == "in_progress"
@@ -1227,7 +1238,7 @@ def test_manual_analysis_does_not_auto_close(client, db_session, engine, monkeyp
     # сразу после ответа)
     resp = client.post(f"{API}/incidents/{incident_id}/analyze")
     assert resp.status_code == 200
-    assert resp.json()["analysis"] == {"scheduled": True}
+    assert_scheduled_analysis(resp.json())
 
     detail = client.get(f"{API}/incidents/{incident_id}").json()
     assert detail["status"] == "in_progress"  # НЕ closed
@@ -1317,7 +1328,7 @@ def test_validation_policy_endpoint(client, db_session):
 def test_incident_description_actualized(client, db_session):
     """Описание инцидента отражает фактическое число событий при обновлении (stage-12)."""
     seed_rule(db_session)
-    client.post(f"{API}/ingest/wazuh", json=make_alert())
+    client.post(f"{API}/ingest/wazuh", json=make_alert(full_log="separate synthetic trigger"))
     client.post(f"{API}/ingest/wazuh", json=make_alert())
 
     detail = client.get(f"{API}/incidents/1").json()
@@ -1718,7 +1729,7 @@ def test_closed_incident_allows_only_reopen(client, db_session, engine, monkeypa
     monkeypatch.setattr("app.db.SessionLocal", sessionmaker(bind=engine))
     resp = client.post(f"{base}/analyze")
     assert resp.status_code == 200
-    assert resp.json()["analysis"] == {"scheduled": True}
+    assert_scheduled_analysis(resp.json())
 
 
 # ---------------------------------------------------------------------------

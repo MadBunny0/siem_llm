@@ -171,9 +171,18 @@ class ResponsePlanOut(BaseModel):
     agent_name: str
 
 
+class AnalysisJobOut(BaseModel):
+    id: int
+    incident_id: int
+    state: str
+    analysis_id: int | None = None
+    error: str | None = None
+
+
 class IncidentDetailOut(IncidentOut):
     """Детальная карточка инцидента: события, история анализов, актив (§3.2)."""
 
+    analysis_job: AnalysisJobOut | None = None
     analysis_version: int = 0
     action_plans: list[ResponsePlanOut] = Field(default_factory=list)
 

@@ -92,6 +92,7 @@ def client(engine, monkeypatch):
 
     # та же конфигурация сессии, что в app.db.get_db (autoflush=False)
     TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    monkeypatch.setattr("app.db.SessionLocal", TestingSessionLocal)
 
     def override_get_db():
         db = TestingSessionLocal()

@@ -34,7 +34,7 @@ from app.services.notification import notify_analyst
 from app.services.risk import calculate_risk_detail, score_to_severity
 
 
-def ingest_alert(db: Session, alert_payload: dict) -> tuple[dict, bool]:
+def ingest_alert(db: Session, alert_payload: dict, *, commit: bool = True) -> tuple[dict, bool]:
     """Полный конвейер обработки одного алерта (используется ingest и мок-сценарии).
 
     Возвращает (result, should_auto_analyze) — см. docstring модуля.
@@ -94,7 +94,10 @@ def ingest_alert(db: Session, alert_payload: dict) -> tuple[dict, bool]:
             db=db,
             event_id=event.id,
         )
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
         return {
             "event_id": event.id,
             "correlated": False,
@@ -129,12 +132,18 @@ def ingest_alert(db: Session, alert_payload: dict) -> tuple[dict, bool]:
         event_id=event.id,
     )
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(incident)
 
     # 5. Уведомление специалистов по ИБ о новом инциденте (§3.4)
     notify_analyst(db, incident, "incident_created")
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
     result = {
         "event_id": event.id,
@@ -210,6 +219,13 @@ def _recompute_formation_risk(
     else:
         severity = score_to_severity(score)
         severity_basis = "risk_score"
+    computed_severity = severity
+    # A subsequent low alert may recompute the rule evidence, but it does
+    # not silently erase an explicit True Positive floor.
+    auto_decision = (incident.severity_factors or {}).get("auto_decision")
+    if (isinstance(auto_decision, dict) and auto_decision.get("reason") == "llm_verdict_tp"
+        and auto_decision.get("state") == "escalated" and severity == "low"):
+        severity = "medium"
     incident.risk_score = score
     incident.severity = severity
 
@@ -221,7 +237,9 @@ def _recompute_formation_risk(
     incident.severity_factors = {
         "basis": severity_basis,
         "severity": severity,
+        "computed_severity": computed_severity,
         "computed_at": datetime.now(timezone.utc).isoformat(),
+        **({"auto_decision": auto_decision} if auto_decision else {}),
         "formation_anchor_event_id": anchor.id,
         "evidence_count": len(evidence),
         # матрица MITRE (basis=mitre_matrix): базовый уровень по тактике +

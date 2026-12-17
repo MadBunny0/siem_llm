@@ -7,7 +7,7 @@
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
@@ -19,14 +19,14 @@ from app.api.common import (
     get_incident_or_404,
 )
 from app.db import get_db
-from app.models import Incident, ResponsePlan, User
+from app.models import AnalysisJob, Incident, ResponsePlan, User
 from app.schemas import (
-    ExecuteActionIn, IncidentDetailOut, IncidentOut, IncidentStatusIn,
+    AnalysisJobOut, ExecuteActionIn, IncidentDetailOut, IncidentOut, IncidentStatusIn,
     PrepareActionIn, ResponsePlanOut,
 )
 from app.services.audit import audit
 from app.services.auth import get_current_user, require_admin
-from app.services.auto_analysis import run_auto_analysis
+from app.services.analysis_jobs import enqueue, existing_request, job_info, latest_job, process_job
 from app.services.execution import (
     LIVE_ATTEMPT_STATES, WAZUH_AR_COMMANDS, claim_response, dispatch_response, undo_incident_real_actions,
 )
@@ -113,6 +113,9 @@ def incident_detail(
         db, (event.src_ip for event in incident.events)
     )
     detail.analysis_version = analysis_version(db, incident_id)
+    job = latest_job(db, incident_id)
+    if job is not None:
+        detail.analysis_job = AnalysisJobOut.model_validate(job_info(job))
     if incident.status != "closed":
         plans = db.scalars(
             select(ResponsePlan).where(
@@ -185,33 +188,43 @@ async def analyze(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
+    idempotency_key: str | None = Header(default=None, max_length=128),
 ):
-    """Ручной запуск интеллектуального анализа инцидента (§3.3.4, §3.4).
-
-    Закрепляет инцидент за аналитиком (если свободен); чужой инцидент
-    аналитику недоступен (stage-14). Закрытый инцидент анализу недоступен
-    (stage-16).
-
-    Stage-18 (фидбек): анализ выполняется В ФОНЕ — синхронный CPU-инференс
-    упирался в таймаут nginx (504). Синхронными остаются только проверки
-    (404/409/права), затем анализ уходит в BackgroundTasks (run_auto_analysis
-    с initiated_by="manual" — ручной анализ не закрывает инцидент автоматически).
-    Ответ отдаётся сразу: {"analysis": {"scheduled": True}} — как у ingest.
-    """
-    incident = get_incident_or_404(db, incident_id)
-    # закрытый инцидент — только возврат в работу (stage-16, фидбек)
-    ensure_incident_open(incident, "анализ недоступен")
-    _ensure_incident_access(incident, user, assign=True)
-    background_tasks.add_task(run_auto_analysis, incident.id, "manual")
-    audit(
-        "incident_analysis_scheduled",
-        {"initiated_by": "manual", "by": user.username},
-        db=db,
-        incident_id=incident.id,
-        user_id=user.id,
-    )
+    """Persist an exact job before returning or starting any analysis."""
+    incident = lock_incident(db, incident_id)
+    if incident is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    _ensure_incident_access(incident, user, assign=False)
+    key = f"{user.id}:{idempotency_key}" if idempotency_key else None
+    previous = existing_request(db, incident_id, "manual", key)
+    if previous is None:
+        ensure_incident_open(incident, "анализ недоступен")
+        _ensure_incident_access(incident, user, assign=True)
+        job = enqueue(db, incident, "manual", key)
+        audit("incident_analysis_scheduled",
+              {"job_id": job.id, "initiated_by": "manual", "by": user.username},
+              db=db, incident_id=incident_id, user_id=user.id)
+    else:
+        job = previous
+    job_id, state = job.id, job.state
     db.commit()
-    return {"incident_id": incident.id, "analysis": {"scheduled": True}}
+    if state == "queued":
+        background_tasks.add_task(process_job, job_id)
+    return {"incident_id": incident_id, "job_id": job_id,
+            "analysis": {"scheduled": state in {"queued", "running"}, "job_id": job_id, "state": state}}
+
+
+@router.get("/incidents/{incident_id}/analysis-jobs/{job_id}", response_model=AnalysisJobOut)
+def analysis_job_status(
+    incident_id: int, job_id: int,
+    db: Session = Depends(get_db), user: User = Depends(get_current_user),
+):
+    get_incident_or_404(db, incident_id)
+    job = db.get(AnalysisJob, job_id)
+    if job is None or job.incident_id != incident_id:
+        raise HTTPException(status_code=404, detail="Задание анализа не найдено.")
+    return job_info(job)
+
 
 
 def _lock_open_response(db: Session, incident_id: int) -> Incident:

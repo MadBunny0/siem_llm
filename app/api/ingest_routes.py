@@ -2,16 +2,18 @@
 app/api/routes.py (stage-19).
 """
 
-from fastapi import APIRouter, BackgroundTasks, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.models import Asset, CorrelationRule, Event, User
 from app.schemas import IngestReferenceOut, WazuhAlert
-from app.services.auto_analysis import run_auto_analysis
+from app.services.analysis_jobs import enqueue, process_job
 from app.services.auth import get_current_user
 from app.services.ingest import ingest_alert
+from app.services.ingest_receipts import reserve_alert
+from app.services.response_plans import lock_incident
 
 router = APIRouter()
 
@@ -27,12 +29,28 @@ def ingest_wazuh(
     Автоанализ LLM для уровней из AUTO_ANALYSIS_LEVELS выполняется в фоне
     (stage-12): приём события больше не блокируется на минутном CPU-инференсе.
     """
-    result, should_auto_analyze = ingest_alert(db, alert.model_dump(exclude_none=True))
+    payload = alert.model_dump(exclude_none=True)
+    receipt, inserted, conflicting = reserve_alert(db, payload)
+    if conflicting:
+        raise HTTPException(status_code=409, detail="ID алерта уже связан с другим событием.")
+    if not inserted:
+        return {**(receipt.result or {}), "duplicate": True}
 
+    result, should_auto_analyze = ingest_alert(db, payload, commit=False)
+    queued_id = None
     if should_auto_analyze:
-        background_tasks.add_task(run_auto_analysis, result["incident_id"])
-        result["analysis"] = {"scheduled": True, "severity": result["severity"]}
+        incident = lock_incident(db, result["incident_id"])
+        job = enqueue(db, incident, "auto_analysis")
+        result["analysis"] = {"scheduled": True, "severity": result["severity"],
+                              "job_id": job.id, "state": job.state}
+        if job.state == "queued":
+            queued_id = job.id
+    receipt.result = result
+    db.commit()  # The event, incident, analysis job and receipt succeed together.
+    if queued_id is not None:
+        background_tasks.add_task(process_job, queued_id)
     return result
+
 
 
 # ---------------------------------------------------------------------------
