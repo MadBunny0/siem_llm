@@ -18,11 +18,16 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import Asset, CorrelationRule, Event
+from app.models import Asset, CorrelationRule, Event, Incident
 from app.services.assets import resolve_asset_id
 from app.services.audit import audit
 from app.services.auto_analysis import auto_analysis_levels
-from app.services.correlation import create_or_update_incident, evaluate_correlation
+from app.services.correlation import (
+    correlation_confidence_for,
+    create_or_update_incident,
+    evaluate_correlation,
+    formation_evidence,
+)
 from app.services.criticality import MITRE_TACTIC_SEVERITY, derive_severity_detail
 from app.services.normalization import normalize_wazuh
 from app.services.notification import notify_analyst
@@ -78,7 +83,7 @@ def ingest_alert(db: Session, alert_payload: dict) -> tuple[dict, bool]:
     )
 
     # 3. Корреляция по правилам из БД (§3.3.2)
-    rule, related, correlation_confidence = evaluate_correlation(db, event)
+    rule, related, _ = evaluate_correlation(db, event)
 
     if rule is None:
         # Инцидент не формируется: событие сохраняется в БД до появления
@@ -97,76 +102,15 @@ def ingest_alert(db: Session, alert_payload: dict) -> tuple[dict, bool]:
             "related_events": 0,
         }, False
 
-    # 4. Оценка риска с учётом критичности актива (§3.3.3)
-    risk_events = [
-        {
-            "raw_data": e.raw_data,
-            "event_type": e.event_type,
-            "asset_criticality": get_asset_criticality(db, e.asset_id),
-        }
-        for e in related
-    ]
-    # вероятность реализации угрозы — из данных события (§3.3.3, p:74);
-    # числовая оценка остаётся для сортировки/отображения (считается один раз —
-    # используется и в расчёте риска, и в severity_factors/аудите)
-    threat_probability = p_implement(risk_events)
-    score, _, risk_breakdown = calculate_risk_detail(
-        risk_events,
-        p_implement=threat_probability,
-        correlation_confidence=correlation_confidence,
-    )
-
-    incident = create_or_update_incident(db, related, risk_score=score)
-
-    # Правило формирования инцидента (фидбек заказчика 2026-11-18): при
-    # создании фиксируется сработавшее правило; на обновлённых инцидентах
-    # (доклейка события другого правила — связанность по активу, §3.3.2)
-    # тактика оценки критичности остаётся по правилу формирования, иначе
-    # разбор «уезжает» за каждым доклеенным событием (проявлено на инциденте
-    # privilege_escalation, в который доклеился brute_force)
+    # 4. Привязка контекста и единая оценка по доказательствам исходного правила.
+    incident = create_or_update_incident(db, related)
     if incident.rule_id is None:
         incident.rule_id = rule.id
-    rule_for_factors = (
-        db.get(CorrelationRule, incident.rule_id) if incident.rule_id is not None else None
-    ) or rule
-
-    # Критичность по матрице MITRE (stage-17, процедура PDF v3.1,
-    # docs/CRITICALITY_MATRIX.md): базовая — по тактике правила, повышение —
-    # по условиям процедуры (критичный актив, маркеры, периметр, флаг
-    # поставщика). Без тактики — числовая модель риска (fallback, §3.3.3)
-    matrix_severity, escalation_reasons, escalation_detail = derive_severity_detail(
-        rule_for_factors, related, incident.asset
-    )
-    if matrix_severity is not None:
-        severity = matrix_severity
-        severity_basis = "mitre_matrix"
+        rule_for_factors = rule
+        anchor_id = event.id
     else:
-        severity = score_to_severity(score)
-        severity_basis = "risk_score"
-    incident.severity = severity
-
-    # Разбор оценки критичности для карточки инцидента (stage-22): из каких
-    # факторов и с какими числами получился итоговый уровень. Полное
-    # переприсвоение JSON-колонки (частичное изменение не отслеживается
-    # SQLAlchemy — см. common.py); на обновлённых инцидентах разбор
-    # пересчитывается под фактический набор событий
-    incident.severity_factors = {
-        "basis": severity_basis,
-        "severity": severity,
-        "computed_at": datetime.now(timezone.utc).isoformat(),
-        # матрица MITRE (basis=mitre_matrix): базовый уровень по тактике +
-        # сработавшие условия повышения с объяснениями (тактика — по правилу
-        # формирования инцидента, стабильна при доклейке)
-        "mitre": {
-            "tactic": rule_for_factors.mitre_tactic,
-            "technique": rule_for_factors.mitre_technique,
-            "base_severity": MITRE_TACTIC_SEVERITY.get(rule_for_factors.mitre_tactic),
-            "escalations": escalation_detail,
-        } if matrix_severity is not None else None,
-        # числовая модель риска (§3.3.3) — рассчитывается всегда (fallback и
-        # числовая метрика «уровень риска» в карточке)
-        "risk": risk_breakdown,
-    }
+        rule_for_factors = db.get(CorrelationRule, incident.rule_id)
+        anchor_id = (incident.severity_factors or {}).get("formation_anchor_event_id")
 
     audit(
         "correlated",
@@ -175,19 +119,8 @@ def ingest_alert(db: Session, alert_payload: dict) -> tuple[dict, bool]:
         incident_id=incident.id,
         event_id=event.id,
     )
-    audit(
-        "risk_calculated",
-        {
-            "risk_score": score,
-            "severity": severity,
-            "severity_basis": severity_basis,
-            "mitre_tactic": rule_for_factors.mitre_tactic,
-            "escalation_reasons": escalation_reasons,
-            "p_implement": threat_probability,
-        },
-        db=db,
-        incident_id=incident.id,
-    )
+    _recompute_formation_risk(db, incident, rule_for_factors, anchor_id)
+    score, severity = incident.risk_score, incident.severity
     audit(
         "incident_created_or_updated",
         {"incident_id": incident.id, "risk_score": score, "severity": severity},
@@ -220,6 +153,104 @@ def ingest_alert(db: Session, alert_payload: dict) -> tuple[dict, bool]:
         settings.auto_analysis and incident.severity in auto_analysis_levels()
     )
     return result, should_auto_analyze
+
+
+def _recompute_formation_risk(
+    db: Session,
+    incident: Incident,
+    rule_for_factors: CorrelationRule | None,
+    anchor_id: int | None,
+) -> None:
+    if rule_for_factors is None:
+        anchor, evidence = None, []
+    else:
+        anchor, evidence = formation_evidence(rule_for_factors, incident, anchor_id)
+    if anchor is None:
+        # Правило могли удалить или изменить. Не подменяем его правилом
+        # нового события и не смешиваем старый score с новой критичностью.
+        audit(
+            "risk_assessment_retained",
+            {
+                "formation_rule_id": incident.rule_id,
+                "reason": "formation_rule_missing" if rule_for_factors is None else "formation_evidence_missing",
+            },
+            db=db,
+            incident_id=incident.id,
+        )
+        return
+
+    risk_events = [
+        {
+            "raw_data": e.raw_data,
+            "event_type": e.event_type,
+            "asset_criticality": get_asset_criticality(db, e.asset_id),
+        }
+        for e in evidence
+    ]
+    # вероятность реализации угрозы — из данных события (§3.3.3, p:74);
+    # числовая оценка остаётся для сортировки/отображения (считается один раз —
+    # используется и в расчёте риска, и в severity_factors/аудите)
+    threat_probability = p_implement(risk_events)
+    score, _, risk_breakdown = calculate_risk_detail(
+        risk_events,
+        p_implement=threat_probability,
+        correlation_confidence=correlation_confidence_for(anchor, evidence),
+    )
+
+    # Критичность по матрице MITRE (stage-17, процедура PDF v3.1,
+    # docs/CRITICALITY_MATRIX.md): базовая — по тактике правила, повышение —
+    # по условиям процедуры (критичный актив, маркеры, периметр, флаг
+    # поставщика). Без тактики — числовая модель риска (fallback, §3.3.3)
+    matrix_severity, escalation_reasons, escalation_detail = derive_severity_detail(
+        rule_for_factors, evidence, incident.asset
+    )
+    if matrix_severity is not None:
+        severity = matrix_severity
+        severity_basis = "mitre_matrix"
+    else:
+        severity = score_to_severity(score)
+        severity_basis = "risk_score"
+    incident.risk_score = score
+    incident.severity = severity
+
+    # Разбор оценки критичности для карточки инцидента (stage-22): из каких
+    # факторов и с какими числами получился итоговый уровень. Полное
+    # переприсвоение JSON-колонки (частичное изменение не отслеживается
+    # SQLAlchemy — см. common.py); на обновлённых инцидентах разбор
+    # пересчитывается по доказательствам исходного правила
+    incident.severity_factors = {
+        "basis": severity_basis,
+        "severity": severity,
+        "computed_at": datetime.now(timezone.utc).isoformat(),
+        "formation_anchor_event_id": anchor.id,
+        "evidence_count": len(evidence),
+        # матрица MITRE (basis=mitre_matrix): базовый уровень по тактике +
+        # сработавшие условия повышения с объяснениями (тактика — по правилу
+        # формирования инцидента, стабильна при доклейке)
+        "mitre": {
+            "tactic": rule_for_factors.mitre_tactic,
+            "technique": rule_for_factors.mitre_technique,
+            "base_severity": MITRE_TACTIC_SEVERITY.get(rule_for_factors.mitre_tactic),
+            "escalations": escalation_detail,
+        } if matrix_severity is not None else None,
+        # числовая модель риска (§3.3.3) — рассчитывается всегда (fallback и
+        # числовая метрика «уровень риска» в карточке)
+        "risk": risk_breakdown,
+    }
+
+    audit(
+        "risk_calculated",
+        {
+            "risk_score": score,
+            "severity": severity,
+            "severity_basis": severity_basis,
+            "mitre_tactic": rule_for_factors.mitre_tactic,
+            "escalation_reasons": escalation_reasons,
+            "p_implement": threat_probability,
+        },
+        db=db,
+        incident_id=incident.id,
+    )
 
 
 def p_implement(risk_events: list[dict]) -> float:

@@ -120,8 +120,9 @@ def evaluate_correlation(db: Session, event: Event) -> tuple[CorrelationRule | N
     Связанными считаются события того же временного окна, совпадающие
     с текущим по IP-адресу источника, учётной записи или защищаемому активу
     (p:59) — совпадение проверяется в SQL, а не перебором всех событий окна.
-    Правило срабатывает, если накоплено не меньше rule.min_events событий —
-    порог повторений («количество повторений аналогичных записей»).
+    Порог повторений считаем только по событиям, удовлетворяющим тому же
+    правилу. Остальные совпавшие по области события остаются контекстом
+    инцидента и могут связывать события разных правил.
     При срабатывании нескольких правил выбирается правило с наибольшим
     приоритетом.
 
@@ -134,6 +135,7 @@ def evaluate_correlation(db: Session, event: Event) -> tuple[CorrelationRule | N
     best_rule: CorrelationRule | None = None
     best_related: list[Event] = []
     best_confidence = 0.0
+    best_match_count = 0
 
     for rule in load_correlation_rules(db):
         if not check_rule_conditions(rule, event):
@@ -152,27 +154,56 @@ def evaluate_correlation(db: Session, event: Event) -> tuple[CorrelationRule | N
             )
         ).all())
         related = [e for e in candidates if e.id != event.id]
-        min_events = rule.min_events or 1
-        if len(related) + 1 < min_events:
+        qualifying = [e for e in related if check_rule_conditions(rule, e)]
+        match_count = len(qualifying) + 1  # входное событие уже проверено
+        if match_count < (rule.min_events or 1):
             continue
-        # достоверность корреляции: средняя доля совпавших признаков (1..3)/3
-        if related:
-            confidence = sum(match_factor_count(event, e) for e in related) / (3 * len(related))
-        else:
-            confidence = 1.0  # одиночное событие — корреляция не разбавляет оценку
+        confidence = correlation_confidence_for(event, qualifying)
         # выбор правила: наивысший приоритет; при равном приоритете — то,
         # что дало больше связанных событий (детерминированный выбор для демо)
         if (
             best_rule is None
-            or (rule.priority, len(related)) > (best_rule.priority, len(best_related))
+            or (rule.priority, match_count) > (best_rule.priority, best_match_count)
         ):
             best_rule = rule
             best_related = related
             best_confidence = confidence
+            best_match_count = match_count
 
     if best_rule is None:
         return None, [], 0.0
     return best_rule, best_related + [event], best_confidence
+
+
+def correlation_confidence_for(anchor: Event, evidence: list[Event]) -> float:
+    """Средняя доля совпавших признаков среди подтверждающих событий."""
+    peers = [event for event in evidence if event.id != anchor.id]
+    if not peers:
+        return 1.0
+    return sum(match_factor_count(anchor, event) for event in peers) / (3 * len(peers))
+
+
+def formation_evidence(
+    rule: CorrelationRule, incident: Incident, anchor_id: int | None
+) -> tuple[Event | None, list[Event]]:
+    """Доказательства для оценки риска, а не весь контекст инцидента.
+
+    Тайм-аут ограничивает срабатывание правила. Оценка уже созданного
+    инцидента опирается на всю историю его связанных событий, удовлетворяющих
+    условиям исходного правила и совпадающих с первым срабатыванием.
+    """
+    qualifying = [e for e in incident.events if check_rule_conditions(rule, e)]
+    if not qualifying:
+        return None, []
+    if anchor_id is None:
+        anchor = min(qualifying, key=lambda e: e.id)  # старые записи, без якоря
+    else:
+        anchor = next((e for e in qualifying if e.id == anchor_id), None)
+        if anchor is None:
+            return None, []
+    return anchor, [
+        e for e in qualifying if e.id == anchor.id or match_factor_count(anchor, e)
+    ]
 
 
 def create_or_update_incident(db: Session, events, risk_score: int = 0) -> Incident:
