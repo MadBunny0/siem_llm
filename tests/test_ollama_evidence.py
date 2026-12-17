@@ -1,4 +1,5 @@
 """Contract, mocked Ollama transport and advisory-only API/queue regression."""
+import asyncio
 import json
 
 import httpx
@@ -60,41 +61,85 @@ def test_evidence_selection_rejects_unsupported_model_assertions(value):
         parse_evidence_selection(value if isinstance(value, str) else json.dumps(value), [51, 52], messages)
 
 
-@pytest.mark.parametrize("mode,reason", [
+_QUEUE_CASES = [
     ("valid", None),
     ("unknown_id", "invalid_model_response"),
     ("invented_quote", "invalid_model_response"),
     ("malformed", "invalid_model_response"),
     ("truncated", "invalid_model_response"),
     ("timeout", "model_response_timeout"),
+]
+
+
+@pytest.mark.parametrize("backend,mode,reason", [
+    *((backend, mode, reason) for backend in ("ollama", "zai") for mode, reason in _QUEUE_CASES),
+    ("zai", "wrong_model", "invalid_model_response"),
+    ("zai", "tool_calls", "invalid_model_response"),
+    ("zai", "redirect", "model_provider_error"),
+    ("zai", "rate_limited", "model_provider_error"),
 ])
 def test_evidence_queue_fail_closed_or_advisory(
-    client, db_session, engine, monkeypatch, wazuh_mock, mode, reason,
+    client, db_session, engine, monkeypatch, wazuh_mock, backend, mode, reason,
 ):
     _seed_low_rule(db_session)
     _wire(monkeypatch, engine, llm.analyze_incident)
-    monkeypatch.setattr(settings, "llm_provider", "ollama")
+    zai = backend == "zai"
+    if zai:
+        monkeypatch.setattr(settings, "llm_provider", "openai")
+        monkeypatch.setattr(settings, "ollama_model", "glm-4.6")
+        monkeypatch.setattr(settings, "ollama_url", "https://api.z.ai/api/paas/v4")
+        monkeypatch.setattr(settings, "llm_api_key", "synthetic-transport-test-key")
+    else:
+        monkeypatch.setattr(settings, "llm_provider", "ollama")
     model_marker = "synthetic-model-text-must-not-leak"
+    ecs_marker = "synthetic-ecs-field-not-for-provider"
     calls = []
     real_client = httpx.AsyncClient
 
     def fake_provider(request):
         payload = json.loads(request.content)
-        assert request.url.path.endswith("/api/chat")
-        schema = payload["format"]
-        (event_id,) = schema["properties"]["evidence_event_ids"]["items"]["enum"]
         assert TEXT in payload["messages"][1]["content"]
-        calls.append(event_id)
+        packet = json.loads(payload["messages"][1]["content"].split("\n", 1)[1])
+        (event,) = packet["events"]
+        event_id = event["event_id"]
+        calls.append((event_id, str(request.url)))
+        assert ecs_marker not in payload["messages"][1]["content"]
+        if zai:
+            assert request.url == httpx.URL("https://api.z.ai/api/paas/v4/chat/completions")
+            assert request.headers["Authorization"] == "Bearer synthetic-transport-test-key"
+            assert payload["model"] == "glm-4.6"
+            assert payload["response_format"] == {"type": "json_object"}
+            assert payload["thinking"] == {"type": "disabled"}
+            assert payload["max_tokens"] <= 256 and "tools" not in payload and "format" not in payload
+            assert set(packet) == {"events", "reported_cause_candidates"}
+            assert packet["reported_cause_candidates"] == [{"event_id": event_id, "quote": QUOTE, "candidate_index": 1}]
+        else:
+            assert request.url.path.endswith("/api/chat")
+            assert payload["format"]["properties"]["evidence_event_ids"]["items"]["enum"] == [event_id]
         if mode == "timeout":
             raise httpx.ReadTimeout(model_marker, request=request)
-        value = compact([event_id], {"event_id": event_id, "quote": QUOTE})
+        if mode == "redirect":
+            return httpx.Response(307, headers={"Location": "https://must-not-follow.invalid"})
+        if mode == "rate_limited":
+            return httpx.Response(429, json={"error": model_marker})
+        value = compact([event_id], 1 if zai else {"event_id": event_id, "quote": QUOTE})
         if mode == "unknown_id":
             value = compact([event_id + 1])
         elif mode == "invented_quote":
-            value["reported_cause"]["quote"] = model_marker
+            # This is physically in the provider reply; GLM must select an index.
+            value["reported_cause"] = {"event_id": event_id, "quote": model_marker}
+        content = model_marker if mode == "malformed" else json.dumps(value)
+        finish = "length" if mode == "truncated" else "stop"
+        if zai:
+            message = {"role": "assistant", "content": content}
+            if mode == "tool_calls":
+                message["tool_calls"] = [{"id": "synthetic-prohibited-tool-request"}]
+            return httpx.Response(200, json={
+                "model": "other-model" if mode == "wrong_model" else "glm-4.6",
+                "choices": [{"finish_reason": finish, "message": message}],
+            })
         return httpx.Response(200, json={
-            "done": True, "done_reason": "length" if mode == "truncated" else "stop",
-            "message": {"content": model_marker if mode == "malformed" else json.dumps(value)},
+            "done": True, "done_reason": finish, "message": {"content": content},
         })
 
     monkeypatch.setattr(llm.httpx, "AsyncClient", lambda **kw: real_client(
@@ -102,6 +147,7 @@ def test_evidence_queue_fail_closed_or_advisory(
     ))
     alert = _low_alert()
     alert["full_log"] = TEXT
+    alert.setdefault("data", {})["qa_marker"] = ecs_marker
     result = client.post(f"{API}/ingest/wazuh", json=alert)
     assert result.status_code == 200
     receipt = result.json()
@@ -109,10 +155,11 @@ def test_evidence_queue_fail_closed_or_advisory(
     detail = client.get(path).json()
     job = client.get(path + f"/analysis-jobs/{receipt['analysis']['job_id']}").json()
     logs = client.get(f"{API}/audit-logs").json()
-    assert len(calls) == 1
+    (call,) = calls
+    event_id = call[0]
     assert detail["severity"] == receipt["severity"] and detail["risk_score"] == receipt["risk_score"]
     assert detail["action_plans"] == []
-    assert detail["source_reported_cause"] == {"event_id": calls[0], "quote": QUOTE}
+    assert detail["source_reported_cause"] == {"event_id": event_id, "quote": QUOTE}
     assert db_session.query(ResponsePlan).count() == db_session.query(ResponseAction).count() == 0
     assert not wazuh_mock.requests
     if reason:
@@ -122,18 +169,56 @@ def test_evidence_queue_fail_closed_or_advisory(
         error = next(row["details"] for row in logs if row["event_type"] == "llm_analysis_failed")
         assert error["display_mode"] == "source_evidence_only" and error["reason"] == reason
         assert model_marker not in repr((logs, job, detail))
+        assert "synthetic-transport-test-key" not in repr((logs, job, detail))
+        if mode in {"redirect", "rate_limited"}:
+            assert error["http_status"] == {"redirect": 307, "rate_limited": 429}[mode]
     else:
         assert detail["status"] == "in_progress" and job["state"] == "completed"
         assert job["analysis_id"] == detail["analyses"][0]["id"]
         raw = detail["analyses"][0]["response_raw"]
-        assert raw["assessment"]["source"] == "ollama_evidence_v1"
-        assert raw["assessment"]["model_output"] == compact(calls, {"event_id": calls[0], "quote": QUOTE})
+        assert raw["assessment"]["source"] == f"{backend}_evidence_v1"
+        assert raw["assessment"]["model_output"] == compact([event_id], {"event_id": event_id, "quote": QUOTE})
         assert raw["assessment"]["evidence"][0]["message"] == TEXT
         assert raw["assessment"]["source_reported_cause"] == detail["source_reported_cause"]
         assert raw["auto_decision"]["reason"] == "independent_authorization_missing"
         assert raw["recommendation"]["verdict"] == "Pending"
         assert raw["recommendation"]["recommended_action"] is None
         assert raw["results"] == []
+
+
+@pytest.mark.parametrize("base,key", [
+    ("https://api.z.ai.evil.invalid/api/paas/v4", "synthetic-key"),
+    ("https://api.z.ai:444/api/paas/v4", "synthetic-key"),
+    ("https://api.z.ai/api/coding/paas/v4", "synthetic-key"),
+    ("https://api.z.ai/api/paas/v4?forged=1", "synthetic-key"),
+    ("http://api.z.ai/api/paas/v4", "synthetic-key"),
+    ("https://api.z.ai/api/paas/v4", ""),
+])
+def test_glm_aborts_before_connecting_without_matching_endpoint_and_key(monkeypatch, base, key):
+    monkeypatch.setattr(settings, "llm_provider", "openai")
+    monkeypatch.setattr(settings, "ollama_model", "glm-4.6")
+    monkeypatch.setattr(settings, "ollama_url", base)
+    monkeypatch.setattr(settings, "llm_api_key", key)
+
+    def blocked(*args, **kwargs):
+        pytest.fail("No outgoing request expected for rejected provider settings")
+
+    monkeypatch.setattr(llm.httpx, "AsyncClient", blocked)
+    with pytest.raises(RuntimeError, match="standard API endpoint"):
+        asyncio.run(llm.analyze_incident({"events": [{"id": 51, "message": TEXT}]}))
+
+
+@pytest.mark.parametrize("index", [True, 0, -1, 2, "1", {"event_id": 51, "quote": QUOTE}])
+def test_glm_rejects_invalid_reported_cause_index(index):
+    with pytest.raises(LLMResponseValidationError):
+        parse_evidence_selection(json.dumps(compact(cause=index)), [51], {51: TEXT},
+                                 indexed_causes=[{"event_id": 51, "quote": QUOTE}])
+
+
+def test_glm_cause_index_must_belong_to_selected_event():
+    with pytest.raises(LLMResponseValidationError):
+        parse_evidence_selection(json.dumps(compact([52], cause=1)), [51, 52], {51: TEXT},
+                                 indexed_causes=[{"event_id": 51, "quote": QUOTE}])
 
 
 def test_openai_transport_is_advisory_but_legacy_record_stays_readable(

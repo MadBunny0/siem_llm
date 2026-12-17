@@ -161,7 +161,7 @@ export default function App({ user, onLogout }) {
       const last = completedJob
         ? detail?.analyses?.find(item => item.id === completedJob.analysis_id)
         : latest;
-      const next = last ? { ...analysisFromHistory(last), version: last.id } : null;
+      const next = last ? { ...analysisFromHistory(last), version: last.id, model: last.model } : null;
       setAnalysis(prev => last && (completedJob ||
         (prev?.version === next?.version && prev?.fromHistory === false))
         ? { ...next, fromHistory: false }
@@ -290,7 +290,8 @@ export default function App({ user, onLogout }) {
   // у панели из истории — в response_raw.recommendation (см. structuredAnalysis).
   const structured = useMemo(() => structuredAnalysis(analysis), [analysis]);
   const assessment = analysis?.response_raw?.assessment;
-  const evidenceAssessment = ['ollama_evidence_v1', 'unverified_provider_v1'].includes(assessment?.source);
+  const verifiedEvidence = ['ollama_evidence_v1', 'zai_evidence_v1'].includes(assessment?.source);
+  const evidenceAssessment = verifiedEvidence || assessment?.source === 'unverified_provider_v1';
   const reviewDecision = analysis?.response_raw?.auto_decision;
   const needsIndependentReview = !incidentClosed &&
     reviewDecision?.state === 'kept_open' &&
@@ -613,7 +614,7 @@ export default function App({ user, onLogout }) {
             )}
           </div>
           <div className="panel detail-panel">
-            {!selected ? <div className="detail-empty"><div className="radar">◉</div><h2>Выберите инцидент</h2><p>Здесь появятся контекст события, результат оценки риска и интеллектуальная рекомендация Qwen2.5-3B.</p></div> : <>
+            {!selected ? <div className="detail-empty"><div className="radar">◉</div><h2>Выберите инцидент</h2><p>Здесь появятся контекст события, результат оценки риска и справочный разбор модели.</p></div> : <>
               <div className="detail-head"><div><span className="muted">ИНЦИДЕНТ #{selected.id}</span><h2>{selected.title}</h2></div><Severity value={selected.severity}/></div>
 
               {/* [7] Краткая памятка по роли аналитика — сворачиваемая */}
@@ -728,7 +729,7 @@ export default function App({ user, onLogout }) {
                 <small role="status">Не удалось проверить задание. Повторяем запрос статуса.</small>
               )}
 
-              {(!evidenceAssessment || analysisJob?.state === 'failed' || assessment?.source !== 'ollama_evidence_v1') &&
+              {(!verifiedEvidence || analysisJob?.state === 'failed') &&
                 incidentDetail?.source_reported_cause && (
                   <SourceReportedCause cause={incidentDetail.source_reported_cause} />
                 )}
@@ -745,6 +746,7 @@ export default function App({ user, onLogout }) {
                       {analysis?.fromHistory && (
                         <span className="initiated-badge history" title="Показан результат последнего анализа; запусти анализ заново для свежего">из истории</span>
                       )}
+                      {analysis.model && <span title="Модель этого анализа">{analysis.model}</span>}
                       <span>{evidenceAssessment ? 'Справочная оценка' : 'Вывод модели'}</span>
                     </span>
                   </div>
@@ -1036,7 +1038,7 @@ export default function App({ user, onLogout }) {
         {activeTab === 'responses' && <ResponsesView request={request} />}
       </section>}
 
-      <footer><span>Intelligent Incident Processing System · Prototype 1.0</span><span>Qwen2.5-3B · Ollama · PostgreSQL</span></footer>
+      <footer><span>Intelligent Incident Processing System · Prototype 1.0</span><span>LLM · PostgreSQL</span></footer>
     </main>
 
       {/* Диалог итогового Summary при закрытии инцидента (фидбек заказчика

@@ -17,3 +17,13 @@ it('does not imply a cause if none was reported', () => {
   expect(screen.getByText('Модель не выделила причину.')).toBeVisible();
   expect(screen.queryByLabelText('Причина из журнала')).toBeNull();
 });
+
+it('shows the verified GLM selection without duplicating or independently confirming the source cause', () => {
+  const cause = {event_id:7, quote:'из-за пустого поля версии'};
+  render(<AssessmentEvidence assessment={{source:'zai_evidence_v1', evidence:[evidence],
+    source_reported_cause:cause, reported_cause:cause}} />);
+  expect(screen.getByRole('region', {name:'Свидетельства SIEM'})).toBeVisible();
+  expect(screen.getByText('Модель выделила ту же причину.')).toBeVisible();
+  expect(screen.getAllByText(cause.quote, {exact:true})).toHaveLength(1);
+  expect(screen.queryByLabelText('Справочная оценка провайдера')).toBeNull();
+});

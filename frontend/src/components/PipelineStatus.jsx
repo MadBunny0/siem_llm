@@ -2,7 +2,7 @@
 //
 // [8]+[9] Этапы строятся только по фактическим данным:
 //  - инцидент уже создан → Wazuh/Normalize/Correlate/Risk завершены всегда;
-//  - Qwen/Validate/Playbook завершены, только если есть хотя бы один анализ
+//  - LLM/Validate/Playbook завершены, только если есть хотя бы один анализ
 //    (свежий или в истории детали); иначе — pending независимо от статуса closed;
 //  - есть ожидающий подтверждения результат → Playbook в состоянии active с подписью;
 //  - статус closed на конвейер не влияет — он показан бейджем в шапке инцидента.
@@ -14,7 +14,7 @@ const STAGES = [
   { id: 'normalize', label: 'Normalize' },
   { id: 'correlate', label: 'Correlate' },
   { id: 'risk', label: 'Risk' },
-  { id: 'qwen', label: 'Qwen' },
+  { id: 'qwen', label: 'LLM' },
   { id: 'validate', label: 'Validate' },
   { id: 'playbook', label: 'Playbook' },
 ];

@@ -150,9 +150,14 @@ def ollama_evidence_schema(event_ids: list[int], claims: list[dict] | None = Non
     }
 
 
-def parse_evidence_selection(content: str, event_ids: list[int],
-                             messages: dict[int, str] | None = None) -> dict:
-    """Independently verify one complete selection and any quoted source claim."""
+def parse_evidence_selection(
+    content: str,
+    event_ids: list[int],
+    messages: dict[int, str] | None = None,
+    *,
+    indexed_causes: list[dict] | None = None,
+) -> dict:
+    """Verify one selection. Z.AI selects by 1-based index, never free text."""
     try:
         result = json.loads(content, object_pairs_hook=_unique_pairs,
                             parse_constant=_reject_json_constant)
@@ -170,6 +175,10 @@ def parse_evidence_selection(content: str, event_ids: list[int],
         _invalid()
     if len(set(chosen)) != len(chosen):
         _invalid()
+    if cause is not None and indexed_causes is not None:
+        if type(cause) is not int or not 1 <= cause <= len(indexed_causes):
+            _invalid()
+        cause = indexed_causes[cause - 1]
     if cause is not None:
         if not isinstance(cause, dict) or cause.keys() != {"event_id", "quote"}:
             _invalid()
@@ -235,6 +244,22 @@ def extract_provider_content(body: object, *, openai: bool) -> str:
     if not _is_text(content):
         _invalid()
     return content
+
+
+def extract_zai_content(body: object, expected_model: str) -> str:
+    """Require the requested model and one complete, text-only completion."""
+    if not isinstance(body, dict) or body.get("model") != expected_model:
+        _invalid()
+    choices = body.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        _invalid()
+    choice = choices[0]
+    message = choice.get("message")
+    if (choice.get("finish_reason") != "stop" or not isinstance(message, dict)
+            or message.get("role") != "assistant" or message.get("tool_calls")
+            or message.get("function_call") or message.get("refusal")):
+        _invalid()
+    return extract_provider_content(body, openai=True)
 
 
 def _validated_action(raw: object, verdict: str) -> str:
