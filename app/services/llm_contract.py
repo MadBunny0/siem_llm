@@ -12,6 +12,9 @@ class LLMResponseValidationError(ValueError):
 
 
 _ERROR = "Malformed or conflicting LLM response"
+ZAI_EVIDENCE_SOURCE = "zai_evidence_v2"
+_ZAI_VERDICTS = {"true_positive", "false_positive", "valid_action", "pending"}
+_ZAI_FACT_KINDS = {"validation_rejected", "validation_accepted", "batch_committed", "batch_aborted"}
 LIST_KEYS = (
     "command_explanation",
     "suspicious_fragments",
@@ -156,6 +159,7 @@ def parse_evidence_selection(
     messages: dict[int, str] | None = None,
     *,
     indexed_causes: list[dict] | None = None,
+    offered_facts: dict[int, str] | None = None,
 ) -> dict:
     """Verify one selection. Z.AI selects by 1-based index, never free text."""
     try:
@@ -163,7 +167,10 @@ def parse_evidence_selection(
                             parse_constant=_reject_json_constant)
     except (ValueError, TypeError, RecursionError):
         _invalid()
-    if not isinstance(result, dict) or result.keys() != {"review_focus", "evidence_event_ids", "reported_cause"}:
+    keys = {"review_focus", "evidence_event_ids", "reported_cause"}
+    if offered_facts is not None:
+        keys |= {"verdict", "fact_refs"}
+    if not isinstance(result, dict) or result.keys() != keys:
         _invalid()
     focus, chosen, cause = (result[key] for key in ("review_focus", "evidence_event_ids", "reported_cause"))
     if not isinstance(focus, str) or focus not in REVIEW_FOCI:
@@ -189,7 +196,25 @@ def parse_evidence_selection(
         if (not _is_text(quote) or not 8 <= len(quote) <= 160
                 or not isinstance(fragment, str) or quote not in fragment or not _CAUSAL_CUE.search(quote)):
             _invalid()
-    return {"review_focus": focus, "evidence_event_ids": chosen, "reported_cause": cause}
+    output = {"review_focus": focus, "evidence_event_ids": chosen, "reported_cause": cause}
+    if offered_facts is not None:
+        verdict, refs = result["verdict"], result["fact_refs"]
+        if not isinstance(verdict, str) or verdict not in _ZAI_VERDICTS:
+            _invalid()
+        if not isinstance(refs, list) or len(refs) > len(chosen):
+            _invalid()
+        seen = set()
+        for ref in refs:
+            if not isinstance(ref, dict) or ref.keys() != {"event_id", "kind"}:
+                _invalid()
+            event_id, kind = ref["event_id"], ref["kind"]
+            if (type(event_id) is not int or event_id not in chosen or event_id in seen
+                    or not isinstance(kind, str) or kind not in _ZAI_FACT_KINDS
+                    or offered_facts.get(event_id) != kind):
+                _invalid()
+            seen.add(event_id)
+        output.update(verdict=verdict, fact_refs=refs)
+    return output
 
 
 def _invalid() -> NoReturn:

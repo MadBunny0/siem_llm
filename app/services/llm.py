@@ -15,6 +15,7 @@ from app.services.llm_contract import (
     source_cause_candidates,
     REVIEW_FOCI,
     EVIDENCE_MESSAGE_CHARS,
+    ZAI_EVIDENCE_SOURCE,
 )
 
 # Сериализация LLM-инференса (stage-18, фидбек): локальная CPU-модель
@@ -162,11 +163,18 @@ OLLAMA_EVIDENCE_PROMPT = _EVIDENCE_REVIEW_PROMPT + """Поле reported_cause_ca
 Причина присвоения уровня, событие «после» и сам тайм-аут не объясняют исход. Если подходящего варианта нет, reported_cause=null.
 Не выдумывай факты, вердикт или команды."""
 
-GLM_EVIDENCE_PROMPT = _EVIDENCE_REVIEW_PROMPT + """Поле reported_cause_candidates содержит перечень цитат с candidate_index.
-Если ровно одна предлагаемая цитата прямо объясняет исход и её event_id выбран,
-reported_cause должен быть РОВНО её целым candidate_index, а не объектом, строкой или номером события.
-Если причины нет, приведена только догадка, описан уровень или порядок событий либо причины противоречат друг другу, reported_cause=null.
-Не пересказывай журнал, не устанавливай вердикт и не предлагай команды."""
+GLM_EVIDENCE_PROMPT = _EVIDENCE_REVIEW_PROMPT.replace(
+    "review_focus, evidence_event_ids и reported_cause",
+    "review_focus, evidence_event_ids, reported_cause, verdict и fact_refs",
+) + """Если одна предлагаемая цитата прямо объясняет исход, укажи её целый candidate_index в reported_cause и выбери event_id.
+Если заявленной причины нет или она неоднозначна, reported_cause=null. Сам тайм-аут, уровень и порядок событий не являются причиной.
+verdict — только true_positive, false_positive, valid_action или pending. Это мнение о событии, не решение SIEM и не команда.
+Для проверки контролируемого импорта:
+- policy_fact.kind validation_rejected и batch_committed с тем же batch_ref, в таком порядке и без противоречий, прямо фиксируют нарушение запрета записи отклонённой партии. Выбери data_validation, оба ID, verdict=true_positive и два fact_refs.
+- Разные batch_ref не подтверждают нарушение. Без пары, при противоречии или неясности используй pending. Дословный текст без policy_fact не доказывает нарушение запрета записи.
+- valid_action допустим при зафиксированной штатной активности, false_positive — если исходные факты явно опровергают предположение инцидента; если данных мало, pending.
+fact_refs — список объектов {"event_id": число, "kind": код из policy_fact именно этого события}. Ссылайся только на события из evidence_event_ids, без повторов. Если нет применимых policy_fact, верни [].
+Не выдумывай факты и не предлагай действий."""
 
 
 def _uses_zai() -> bool:
@@ -175,11 +183,12 @@ def _uses_zai() -> bool:
     return settings.llm_provider == "openai" and settings.ollama_model.strip().casefold() == _ZAI_MODEL
 
 
-def _evidence_packet(context: dict) -> list[dict]:
+def _evidence_packet(context: dict, *, include_policy: bool = False) -> list[dict]:
     entries = context.get("events")
     if not isinstance(entries, list):
         return []
     rows = {}
+    policy_facts = context.get("import_policy_facts", {}) if include_policy else {}
     anchor = context.get("formation_anchor_event_id")
     candidates = entries[-_MAX_EVIDENCE_EVENTS:]
     # Keep the trigger, if known, even after newer context fills the snapshot.
@@ -199,6 +208,8 @@ def _evidence_packet(context: dict) -> list[dict]:
             "event_type": event_type[:80] if isinstance(event_type, str) else "",
             "message": message[:EVIDENCE_MESSAGE_CHARS] if isinstance(message, str) else "",
         }
+        if event_id in policy_facts:
+            rows[event_id]["policy_fact"] = policy_facts[event_id]
     return list(rows.values())
 
 
@@ -212,7 +223,7 @@ def render_full_prompt(context: dict) -> str:
     """
     zai = _uses_zai()
     if zai or settings.llm_provider != "openai":
-        events = _evidence_packet(context)
+        events = _evidence_packet(context, include_policy=zai)
         claims = source_cause_candidates(events)
         if zai:
             claims = [{"candidate_index": index, **claim} for index, claim in enumerate(claims, 1)]
@@ -220,9 +231,10 @@ def render_full_prompt(context: dict) -> str:
         prompt = GLM_EVIDENCE_PROMPT if zai else OLLAMA_EVIDENCE_PROMPT
         return (f"[SYSTEM]\n{prompt}\n\n"
                 f"[USER]\n{OLLAMA_USER_PREFIX}{json.dumps(packet, ensure_ascii=False)}")
+    provider_context = {key: value for key, value in context.items() if key != "import_policy_facts"}
     return (
         f"[SYSTEM]\n{SYSTEM_PROMPT}\n\n"
-        f"[USER]\n{USER_PROMPT_PREFIX}{json.dumps(context, ensure_ascii=False, default=str)}"
+        f"[USER]\n{USER_PROMPT_PREFIX}{json.dumps(provider_context, ensure_ascii=False, default=str)}"
     )
 
 
@@ -264,7 +276,7 @@ async def analyze_incident(incident: dict) -> dict:
         }
         headers = {"Authorization": f"Bearer {settings.llm_api_key}"} if settings.llm_api_key else None
     else:
-        packet = _evidence_packet(incident)
+        packet = _evidence_packet(incident, include_policy=zai)
         event_ids = [event["event_id"] for event in packet]
         if not event_ids:
             raise LLMResponseValidationError("No reviewable event evidence")
@@ -323,6 +335,9 @@ async def analyze_incident(incident: dict) -> dict:
     choice = parse_evidence_selection(
         content, event_ids, {event_id: event["message"] for event_id, event in rows.items()},
         indexed_causes=claims if zai else None,
+        offered_facts={
+            event_id: event["policy_fact"]["kind"] for event_id, event in rows.items() if "policy_fact" in event
+        } if zai else None,
     )
     cause = choice["reported_cause"]
     if cause is not None and cause not in claims:
@@ -336,7 +351,7 @@ async def analyze_incident(incident: dict) -> dict:
         "explanation": "Модель выбрала фокус и события, но не установила факт компрометации или разрешённости.",
         "recommendations": [next_check],
         "assessment": {
-            "source": "zai_evidence_v1" if zai else "ollama_evidence_v1", "focus_label": label,
+            "source": ZAI_EVIDENCE_SOURCE if zai else "ollama_evidence_v1", "focus_label": label,
             "model_output": choice, "evidence": evidence, "reported_cause": choice["reported_cause"],
         },
     }

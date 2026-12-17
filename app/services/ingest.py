@@ -214,7 +214,7 @@ def _recompute_formation_risk(
     # A subsequent low alert may recompute the rule evidence, but it does
     # not silently erase an explicit True Positive floor.
     auto_decision = (incident.severity_factors or {}).get("auto_decision")
-    if (isinstance(auto_decision, dict) and auto_decision.get("reason") == "llm_verdict_tp"
+    if (isinstance(auto_decision, dict) and auto_decision.get("reason") in {"llm_verdict_tp", "data_supported_true_positive"}
         and auto_decision.get("state") == "escalated" and severity == "low"):
         severity = "medium"
     incident.risk_score = score

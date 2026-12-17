@@ -53,6 +53,8 @@ def test_fresh_init_requires_explicit_admin_and_leaves_no_demos(bind, admin_env)
         assert verify_password(admin_env["SIEM_BOOTSTRAP_ADMIN_PASSWORD"], admin.password_hash)
         assert _rows(session, models.User) == 1
         assert _rows(session, models.CorrelationRule) > 0
+        assert session.scalar(select(models.CorrelationRule).where(
+            models.CorrelationRule.name == "guarded_import_outcomes")).is_active
         assert _rows(session, models.Playbook) > 0
         assert _rows(session, models.ValidationPolicy) == 4
         for model in (models.NetworkZone, models.Asset, models.Event, models.Incident):
@@ -215,3 +217,26 @@ def test_feature_tables_are_added_on_upgrade_after_first_boot(bind, admin_env, m
     finally:
         for table in tables:
             metadata.remove(table)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_guarded_import_additive_revision_preserves_existing_rule(bind, admin_env, existing):
+    init_db.initialize_database(bind, admin_env)
+    with Session(bind) as session, session.begin():
+        rule = session.scalar(select(models.CorrelationRule).where(
+            models.CorrelationRule.name == "guarded_import_outcomes"))
+        if existing:
+            rule.is_active = False
+            rule.priority = 27
+        else:
+            session.delete(rule)
+    with bind.begin() as conn:
+        # Replay the upgrade marker only against this disposable schema.
+        conn.execute(init_db._HISTORY.delete().where(init_db._HISTORY.c.revision == init_db._GUARDED_IMPORT))
+    init_db.initialize_database(bind, {})
+    init_db.initialize_database(bind, {})
+    with Session(bind) as session:
+        rules = list(session.scalars(select(models.CorrelationRule).where(
+            models.CorrelationRule.name == "guarded_import_outcomes")))
+        assert len(rules) == 1
+        assert (rules[0].is_active, rules[0].priority) == ((False, 27) if existing else (True, 9))

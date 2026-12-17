@@ -4,6 +4,20 @@ The core rules and playbooks are installed once on a fresh database.
 The demo catalog uses documentation address space (RFC 5737).
 """
 
+GUARDED_IMPORT_RULE = {
+    "name": "guarded_import_outcomes",
+    "description": "Сверка решения валидации и исхода записи партий в контролируемом импорте",
+    "conditions": [
+        {"field": "event_type", "operator": "in", "value": [
+            "guarded_import_validation", "guarded_import_persistence",
+        ]},
+    ],
+    "time_window_minutes": 5,
+    "min_events": 2,
+    "priority": 9,
+    "is_active": True,
+}
+
 CORRELATION_RULES = [
     {
         # T1110 Метод перебора (§3.3.2: «подбор паролей»)

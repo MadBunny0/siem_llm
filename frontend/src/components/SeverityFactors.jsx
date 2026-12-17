@@ -113,6 +113,9 @@ export default function SeverityFactors({ factors }) {
     );
   }
 
+  const autoDecision = factors.auto_decision;
+  const evidencedIncrease = autoDecision?.reason === 'data_supported_true_positive';
+  const evidenceIds = (autoDecision?.evidence_event_ids || []).filter(Number.isInteger);
   const basisLabel = BASIS_LABELS[factors.basis] || factors.basis;
   return (
     <section className="severity-factors" data-testid="severity-factors">
@@ -122,7 +125,16 @@ export default function SeverityFactors({ factors }) {
           <Severity value={factors.severity || factors.auto_decision?.to} />
           <span className="sf-basis" title="Основание оценки: матрица MITRE по тактике правила либо числовая модель риска, если тактика у правила не задана">{basisLabel}</span>
         </div>
-        {factors.auto_decision?.state === 'escalated' && factors.auto_decision.detail && (
+        {evidencedIncrease && (
+          <div className="sf-line" data-testid="sf-evidence-escalation">
+            <strong>Итоговая критичность после проверки доказательств SIEM:</strong>{' '}
+            <Severity value={autoDecision.from} /> → <Severity value={autoDecision.to} />
+            {autoDecision.detail && <div>{autoDecision.detail}</div>}
+            {evidenceIds.length > 0 && <div>События повышения: {evidenceIds.map(id => `#${id}`).join(', ')}</div>}
+            <div>Числовой расчёт риска приведён отдельно.</div>
+          </div>
+        )}
+        {!evidencedIncrease && factors.auto_decision?.state === 'escalated' && factors.auto_decision.detail && (
           <div className="sf-line" data-testid="sf-auto-escalation">{factors.auto_decision.detail}</div>
         )}
         {factors.mitre && <MatrixPart mitre={factors.mitre} severity={factors.computed_severity || factors.severity} />}

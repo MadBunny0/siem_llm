@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app import models
 from app.db import Base, engine
-from app.init_catalog import CORRELATION_RULES, PLAYBOOKS
+from app.init_catalog import CORRELATION_RULES, GUARDED_IMPORT_RULE, PLAYBOOKS
 from app.services.security import hash_password
 from app.services.validation import ALLOWED_ACTIONS
 
@@ -57,6 +57,7 @@ _FEATURE_REVISIONS: Final = (
     ("004_analysis_queue_and_ingest_receipts", ("analysis_jobs", "analysis_requests", "ingest_receipts")),
 )
 _BOOTSTRAP = "bootstrap_v1"
+_GUARDED_IMPORT = "005_guarded_import_policy"
 _DEMO_CATALOG = "demo_catalog_v1"
 _DEMO_USER = "demo_analyst_v1"
 
@@ -153,6 +154,19 @@ def initialize_database(bind: Engine, env: Mapping[str, str]) -> None:
             if credentials is not None:
                 _bootstrap_fresh(conn, credentials)
             _record(conn, _BOOTSTRAP)
+        if _GUARDED_IMPORT not in applied:
+            columns = {column["name"] for column in inspect(conn).get_columns("correlation_rules")}
+            if set(models.CorrelationRule.__table__.columns.keys()) <= columns:
+                # Install only this rule, preserving every existing setting.
+                with Session(bind=conn) as session:
+                    present = session.scalar(select(models.CorrelationRule.id)
+                        .where(models.CorrelationRule.name == GUARDED_IMPORT_RULE["name"]).limit(1))
+                    if present is None:
+                        session.add(models.CorrelationRule(**GUARDED_IMPORT_RULE))
+                        session.flush()
+                _record(conn, _GUARDED_IMPORT)
+            else:
+                logger.warning("Guarded import rule not installed: correlation rule layout is incomplete.")
 
 
 def seed_demo(bind: Engine, env: Mapping[str, str]) -> None:

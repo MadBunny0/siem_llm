@@ -20,6 +20,35 @@ export function SourceReportedCause({ cause }) {
   );
 }
 
+const GLM_VERDICTS = {
+  true_positive: 'True Positive',
+  false_positive: 'False Positive',
+  valid_action: 'Разрешённая активность',
+  pending: 'Требует проверки',
+};
+
+const EVIDENCE_STATES = {
+  confirmed: 'Вывод поддержан данными событий',
+  not_confirmed: 'Данных недостаточно для подтверждения вывода',
+  not_applicable: 'Не применяется к этому вердикту',
+};
+
+function GlmEvidenceCheck({ assessment }) {
+  const check = assessment.evidence_check;
+  const ids = (check?.evidence_event_ids || []).filter(Number.isInteger);
+  return (
+    <>
+      <div><strong>Вердикт GLM:</strong> {GLM_VERDICTS[assessment.model_output?.verdict] || 'Не указан'}</div>
+      <section aria-label="Проверка доказательств SIEM">
+        <h4>Проверка доказательств SIEM</h4>
+        <p>{EVIDENCE_STATES[check?.state] || 'Результат проверки не указан'}</p>
+        {check?.detail && <p>{check.detail}</p>}
+        {ids.length > 0 && <p>События проверки: {ids.map(id => `#${id}`).join(', ')}</p>}
+      </section>
+    </>
+  );
+}
+
 export function AssessmentEvidence({ assessment, decision, showSource = true }) {
   if (assessment.source === 'unverified_provider_v1') return (
     <section className="analysis-block" aria-label="Справочная оценка провайдера">
@@ -29,6 +58,7 @@ export function AssessmentEvidence({ assessment, decision, showSource = true }) 
   );
   return (
     <section className="analysis-block" aria-label="Свидетельства SIEM">
+      {assessment.source === 'zai_evidence_v2' && <GlmEvidenceCheck assessment={assessment} />}
       <h4>Независимое решение</h4>
       <p>{decision || 'Требуется проверка оператора. Действия не назначены.'}</p>
       {assessment.focus_label && <p>Фокус проверки: {assessment.focus_label}</p>}

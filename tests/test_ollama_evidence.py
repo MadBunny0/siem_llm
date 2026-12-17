@@ -128,6 +128,8 @@ def test_evidence_queue_fail_closed_or_advisory(
         elif mode == "invented_quote":
             # This is physically in the provider reply; GLM must select an index.
             value["reported_cause"] = {"event_id": event_id, "quote": model_marker}
+        if zai:
+            value.update(verdict="pending", fact_refs=[])
         content = model_marker if mode == "malformed" else json.dumps(value)
         finish = "length" if mode == "truncated" else "stop"
         if zai:
@@ -176,8 +178,12 @@ def test_evidence_queue_fail_closed_or_advisory(
         assert detail["status"] == "in_progress" and job["state"] == "completed"
         assert job["analysis_id"] == detail["analyses"][0]["id"]
         raw = detail["analyses"][0]["response_raw"]
-        assert raw["assessment"]["source"] == f"{backend}_evidence_v1"
-        assert raw["assessment"]["model_output"] == compact([event_id], {"event_id": event_id, "quote": QUOTE})
+        assert raw["assessment"]["source"] == ("zai_evidence_v2" if zai else "ollama_evidence_v1")
+        expected = compact([event_id], {"event_id": event_id, "quote": QUOTE})
+        if zai:
+            expected.update(verdict="pending", fact_refs=[])
+            assert raw["assessment"]["evidence_check"]["state"] == "not_applicable"
+        assert raw["assessment"]["model_output"] == expected
         assert raw["assessment"]["evidence"][0]["message"] == TEXT
         assert raw["assessment"]["source_reported_cause"] == detail["source_reported_cause"]
         assert raw["auto_decision"]["reason"] == "independent_authorization_missing"

@@ -290,7 +290,7 @@ export default function App({ user, onLogout }) {
   // у панели из истории — в response_raw.recommendation (см. structuredAnalysis).
   const structured = useMemo(() => structuredAnalysis(analysis), [analysis]);
   const assessment = analysis?.response_raw?.assessment;
-  const verifiedEvidence = ['ollama_evidence_v1', 'zai_evidence_v1'].includes(assessment?.source);
+  const verifiedEvidence = ['ollama_evidence_v1', 'zai_evidence_v1', 'zai_evidence_v2'].includes(assessment?.source);
   const evidenceAssessment = verifiedEvidence || assessment?.source === 'unverified_provider_v1';
   const reviewDecision = analysis?.response_raw?.auto_decision;
   const needsIndependentReview = !incidentClosed &&

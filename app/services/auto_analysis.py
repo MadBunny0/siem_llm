@@ -7,10 +7,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import Analysis, Incident
+from app.models import Analysis, CorrelationRule, Incident
 from app.services.audit import audit
 from app.services.llm import LLMResponseValidationError, analyze_incident, render_full_prompt
-from app.services.llm_contract import incident_source_cause
+from app.services.import_policy import check_model_verdict, model_facts
+from app.services.llm_contract import ZAI_EVIDENCE_SOURCE, incident_source_cause
 from app.services.network_zones import resolve_source_zones
 from app.services.response_plans import lock_incident
 
@@ -165,6 +166,7 @@ async def _run_incident_analysis(
         "severity": incident.severity,
         "risk_score": incident.risk_score,
         "formation_anchor_event_id": anchor,
+        "import_policy_facts": model_facts(context_events, incident.asset_id),
         # сведения о защищаемом активе (§3.3.4, p:86)
         "asset": {
             "name": asset.name,
@@ -245,8 +247,29 @@ async def _run_incident_analysis(
         # External provider output is explicitly advisory, not operational authority.
         assessment = {"source": "unverified_provider_v1", "model_output": dict(recommendation)}
     assessment["source_reported_cause"] = incident_source_cause(incident.events, incident.severity_factors)
-    recommendation.update({"verdict": "Pending", "recommended_action": None, "action": None})
     decision = _independent_review()
+    promotion = None
+    if assessment["source"] == ZAI_EVIDENCE_SOURCE:
+        rule = db.get(CorrelationRule, incident.rule_id) if incident.rule_id is not None else None
+        proof = check_model_verdict(incident, rule, assessment["model_output"])
+        assessment["evidence_check"] = proof
+        if proof["state"] == "confirmed" and incident.severity == "low":
+            promotion = {
+                "state": "escalated", "reason": "data_supported_true_positive",
+                "verdict": "True Positive", "from": "low", "to": "medium",
+                "detail": "Low → Medium: SIEM сверила отказ валидации и последующую запись одной партии. Инцидент остаётся открытым.",
+                "evidence_event_ids": proof["evidence_event_ids"],
+                "rule_id": proof["rule_id"], "rule": proof["rule"], "asset_id": proof["asset_id"],
+                "facts": proof["facts"],
+            }
+            factors = incident.severity_factors or {}
+            incident.severity_factors = {
+                **factors, "computed_severity": factors.get("computed_severity") or "low",
+                "severity": "medium", "auto_decision": promotion,
+            }
+            incident.severity = "medium"
+            decision = promotion
+    recommendation.update({"verdict": decision["verdict"], "recommended_action": None, "action": None})
 
     analysis = Analysis(
         incident_id=incident.id,
@@ -265,11 +288,15 @@ async def _run_incident_analysis(
     db.add(analysis)
     incident.status = "in_progress"
     incident.updated_at = datetime.now(timezone.utc)
-    # Attack type, risk and severity stay with deterministic SIEM rules; no response plan is proposed.
+    # No response plan is proposed. Numeric risk and detection type remain deterministic.
+    db.flush()
+    if promotion is not None:
+        audit("incident_severity_escalated", {"job_id": job_id, "analysis_id": analysis.id, **promotion},
+              db=db, incident_id=incident.id)
     if initiated_by == "auto_analysis":
         audit("incident_auto_close_skipped", {"job_id": job_id, **decision}, db=db, incident_id=incident.id)
     audit("incident_analyzed", {"initiated_by": initiated_by, "job_id": job_id,
-                                "analysis_source": assessment["source"], "verdict": "Pending"},
+                                "analysis_source": assessment["source"], "verdict": decision["verdict"]},
           db=db, incident_id=incident.id)
     db.flush()
 

@@ -245,6 +245,10 @@ def create_or_update_incident(
                 formation,
             )
             .order_by((Incident.rule_id == winner.id).desc(), Incident.id)
+            # Serialize severity recomputation with an analysis publishing a
+            # durable promotion. Read the row again after waiting for the lock.
+            .with_for_update(of=Incident, key_share=True)
+            .execution_options(populate_existing=True)
         ).unique()
         event_ids = {event.id for event in events}
         for candidate in candidates:
