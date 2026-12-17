@@ -26,9 +26,16 @@ def reserve_alert(db: Session, payload: dict) -> tuple[IngestReceipt, bool, bool
     key = "alert:" + _digest([manager_name, str(alert_id)]) if manager_name and alert_id is not None else "body:" + fingerprint
     dialect = db.get_bind().dialect.name
     insert = {"postgresql": pg_insert, "sqlite": sqlite_insert}[dialect]
-    claim = db.execute(
+    statement = (
         insert(IngestReceipt).values(key=key, payload_digest=fingerprint)
         .on_conflict_do_nothing(index_elements=[IngestReceipt.key])
     )
+    if dialect == "postgresql":
+        # RETURNING produces a key only when this transaction inserted the
+        # row; the PostgreSQL driver/ORM result's rowcount is not reliable.
+        inserted = db.scalar(statement.returning(IngestReceipt.key)) is not None
+    else:
+        # Keep SQLite compatibility before 3.35 (which introduced RETURNING).
+        inserted = db.execute(statement).rowcount == 1
     receipt = db.get(IngestReceipt, key)
-    return receipt, claim.rowcount == 1, receipt.payload_digest != fingerprint
+    return receipt, inserted, receipt.payload_digest != fingerprint
