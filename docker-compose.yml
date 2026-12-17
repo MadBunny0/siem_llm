@@ -22,6 +22,8 @@ services:
       target: base
     environment:
       DATABASE_URL: postgresql+psycopg://siem:siem@db:5432/siem
+      SIEM_BOOTSTRAP_ADMIN_USERNAME: ${SIEM_BOOTSTRAP_ADMIN_USERNAME:-}
+      SIEM_BOOTSTRAP_ADMIN_PASSWORD: ${SIEM_BOOTSTRAP_ADMIN_PASSWORD:-}
     depends_on:
       db:
         condition: service_healthy
