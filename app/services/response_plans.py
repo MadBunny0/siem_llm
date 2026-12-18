@@ -124,6 +124,7 @@ def public_plan(plan: ResponsePlan) -> dict:
         "target": scope["target"], "asset_name": scope["asset_name"],
         "source_ips": scope["source_ips"],
         "agent_id": recipient["id"], "agent_name": recipient["name"],
+        **({"triage_profile": plan.route["triage_profile"]} if plan.route.get("triage_profile") else {}),
     }
 
 

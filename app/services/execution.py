@@ -1,17 +1,19 @@
 """Submit only frozen response plans and record attempts before transport."""
 
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.models import Analysis, Incident, ResponseAction, ResponsePlan
 from app.services.audit import audit
-from app.services.response_plans import lock_incident, plan_fingerprint
+from app.services.response_plans import PlanUnavailable, lock_incident, plan_fingerprint
+from app.services.triage_artifacts import COMMAND as TRIAGE_COMMAND, PROFILE as TRIAGE_PROFILE, ensure_triage_route
 from app.services.validation import PASSIVE_ACTIONS
 from app.services.wazuh_api import WazuhAPIError, WazuhClient, manager_accepted, manager_identity
 
-# Existing response/rollback interfaces; no new commands or destinations.
+# Fixed existing response interfaces and the restricted manual Linux profile.
 WAZUH_AR_COMMANDS: dict[str, tuple[str, str, str | None]] = {
     "block_ip": ("!block-ip.sh", "add", "delete"),
     "disable_account": ("!lock-account.sh", "lock", "unlock"),
@@ -19,7 +21,7 @@ WAZUH_AR_COMMANDS: dict[str, tuple[str, str, str | None]] = {
     # правка заказчика (2026-11-29): физические эффекты для «пассивных»
     # playbook — файл мониторинга и бандл доказательств на ВМ актива
     "monitor": ("!monitor-incident.sh", "start", "stop"),
-    "collect_evidence": ("!collect-evidence.sh", "collect", "seal"),
+    "collect_evidence": (TRIAGE_COMMAND, "collect", None),
     # Разрыв VPN-сессии — одноразовое, необратимое действие.
     "terminate_vpn": ("!kill-vpn.sh", "kill", None),
 }
@@ -41,6 +43,14 @@ def _ar_arguments(action: str, verb: str, target: str) -> list[str]:
 
 
 def _mark(incident: Incident, record_id: int, action: str, metadata: dict) -> None:
+    public_triage = {}
+    job = metadata.get("triage")
+    if isinstance(job, dict) and job.get("profile") == TRIAGE_PROFILE:
+        report = job.get("report") or {}
+        public_triage = {
+            "triage_profile": TRIAGE_PROFILE,
+            "triage_state": report.get("state", "failed" if metadata["state"] == NOT_STARTED else "awaiting"),
+        }
     incident.manual_actions = {
         **(incident.manual_actions or {}),
         action: {
@@ -53,6 +63,7 @@ def _mark(incident: Incident, record_id: int, action: str, metadata: dict) -> No
             "agent_id": metadata["wazuh"]["agent_id"],
             "attempt_id": record_id,
             "rollback_state": (metadata.get("rollback") or {}).get("state"),
+            **public_triage,
         },
     }
 
@@ -87,6 +98,13 @@ def claim_response(
     """Claim the one plan under the incident lock and durably log the attempt."""
     if _live_attempt(db, incident.id, plan):
         return None
+    triage_id = None
+    if plan.action == "collect_evidence":
+        try:
+            ensure_triage_route(plan.route)
+        except PlanUnavailable:
+            return None
+        triage_id = uuid4().hex
     claimed = db.execute(
         update(ResponsePlan).where(ResponsePlan.id == plan.id, ResponsePlan.state == "prepared")
         .values(state="claimed").execution_options(synchronize_session=False)
@@ -107,7 +125,10 @@ def claim_response(
             "command": command, "arguments": _ar_arguments(action, verb, target),
         },
     }
-    # The irreversible VPN action has neither undo arguments nor an undo verb.
+    if triage_id is not None:
+        metadata["triage"] = {"profile": TRIAGE_PROFILE, "request_id": triage_id}
+        metadata["wazuh"]["arguments"] = [verb, str(incident.id), triage_id, recipient["id"]]
+    # Neither read-only triage nor the irreversible VPN action has an undo command.
     if undo_verb is not None:
         metadata["undo_arguments"] = _ar_arguments(action, undo_verb, target)
     record = ResponseAction(
@@ -130,7 +151,8 @@ def claim_response(
     return record_id, metadata
 
 
-def _send_saved(route: dict, command: str, arguments: list[str], rollback: bool = False) -> dict:
+def _send_saved(route: dict, command: str, arguments: list[str], rollback: bool = False,
+                *, linux_platform: str | None = None) -> dict:
     """Submit at most once to the recorded recipient; a receipt is not an effect."""
     verb = "отката" if rollback else "реагирования"
     recipient = route["recipient"]
@@ -140,7 +162,9 @@ def _send_saved(route: dict, command: str, arguments: list[str], rollback: bool 
     attempted = False
     try:
         with WazuhClient() as client:
-            if not client.matches_agent(recipient):
+            match = (client.matches_agent(recipient, linux_platform=linux_platform) if linux_platform is not None
+                     else client.matches_agent(recipient))
+            if not match:
                 return {"state": NOT_STARTED, "reason": "recipient_changed",
                         "detail": "Сохранённый адресат не подтверждён. Команда не отправлена."}
             attempted = True
@@ -185,7 +209,27 @@ def dispatch_response(
     validation: dict, playbook_fields: dict, confirmed_by: str | None = None,
 ) -> dict:
     transport = metadata["wazuh"]
-    outcome = _send_saved(metadata["route"], transport["command"], transport["arguments"])
+    if action == "collect_evidence":
+        # Fail closed even for historical prepared attempts. Never dispatch the
+        # previous broad collector or construct a command/path from a report.
+        triage = metadata.get("triage") or {}
+        request_id = triage.get("request_id")
+        try:
+            ensure_triage_route(metadata["route"])
+            if (triage.get("profile") != TRIAGE_PROFILE or transport["command"] != TRIAGE_COMMAND
+                    or not isinstance(request_id, str) or len(request_id) != 32
+                    or any(char not in "0123456789abcdef" for char in request_id)
+                    or transport["arguments"] != ["collect", str(incident_id), request_id,
+                                                  metadata["route"]["recipient"]["id"]]):
+                raise PlanUnavailable("Маршрут Трианжа не подтверждён.")
+        except PlanUnavailable:
+            outcome = {"state": NOT_STARTED, "reason": "triage_route_unverified",
+                       "detail": "Ограниченный маршрут Трианжа не подтверждён. Сбор не отправлен."}
+        else:
+            outcome = _send_saved(metadata["route"], TRIAGE_COMMAND, transport["arguments"],
+                                  linux_platform=metadata["route"]["recipient"]["platform"])
+    else:
+        outcome = _send_saved(metadata["route"], transport["command"], transport["arguments"])
     result = {
         **playbook_fields, "executed": False, "mode": "real", "state": outcome["state"],
         "action": action, "target": metadata["target"], "attempt_id": record_id,
@@ -195,11 +239,16 @@ def dispatch_response(
         result["reason"] = outcome["reason"]
     incident = lock_incident(db, incident_id)
     record = db.get(ResponseAction, record_id, populate_existing=True)
-    metadata = {**metadata, "state": outcome["state"], "delivery_detail": outcome["detail"],
+    # The delivery write cannot erase a terminal report reconciled by a
+    # concurrent reader after the attempt was durably recorded.
+    saved = record.metadata_json or metadata
+    metadata = {**saved, "state": outcome["state"], "delivery_detail": outcome["detail"],
                 "delivery_checked_at": _now()}
-    if outcome["state"] == MANAGER_ACCEPTED and action == "collect_evidence":
-        metadata["snapshot"] = _collect_incident_snapshot(db, incident)
-        result["snapshot"] = metadata["snapshot"]
+    job = metadata.get("triage")
+    if isinstance(job, dict) and job.get("profile") == TRIAGE_PROFILE:
+        report = job.get("report") or {}
+        result["triage_profile"] = TRIAGE_PROFILE
+        result["triage_state"] = report.get("state", "failed" if outcome["state"] == NOT_STARTED else "awaiting")
     record.metadata_json = metadata
     record.result = result["result"]
     marker = (incident.manual_actions or {}).get(action) or {}
@@ -288,33 +337,3 @@ def undo_incident_real_actions(db: Session, incident: Incident, requested_by: st
     record_ids = [record.id for record in records
                   if (record.metadata_json or {}).get("state") != NOT_STARTED]
     return [_undo_saved(db, incident_id, record_id, requested_by) for record_id in record_ids]
-
-
-def _collect_incident_snapshot(db: Session, incident: Incident) -> dict:
-    """Снимок доказательств по инциденту: события + анализы (внутренний,
-    без агента — снимок состояния ВМ удалён вместе с агентами stage-20)."""
-    events = [
-        {
-            "id": e.id,
-            "timestamp": e.timestamp.isoformat() if e.timestamp else None,
-            "source": e.source,
-            "event_type": e.event_type,
-            "user": e.user,
-            "src_ip": e.src_ip,
-        }
-        for e in incident.events
-    ]
-    analyses = list(
-        db.scalars(
-            select(Analysis).where(Analysis.incident_id == incident.id).order_by(Analysis.created_at)
-        ).all()
-    )
-    return {
-        "incident_id": incident.id,
-        "severity": incident.severity,
-        "status": incident.status,
-        "risk_score": incident.risk_score,
-        "events": events,
-        "analyses_count": len(analyses),
-        "collected_at": datetime.now(timezone.utc).isoformat(),
-    }

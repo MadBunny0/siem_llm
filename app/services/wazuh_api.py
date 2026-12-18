@@ -10,6 +10,10 @@ from app.config import settings
 
 logger = logging.getLogger("wazuh_api")
 
+# Wazuh 4.7 returns the distribution identifier in os.platform, not the
+# generic OS family. Unsupported, missing, or changed identities fail closed.
+LINUX_TRIAGE_PLATFORMS = frozenset({"kali", "debian", "ubuntu"})
+
 
 class WazuhAPIError(Exception):
     """Ошибка обращения к Wazuh Manager API (сеть/HTTP)."""
@@ -172,20 +176,32 @@ class WazuhClient:
     def find_agent(self, name: str) -> dict | None:
         items = self._agents({"limit": 500})
         matches = [item for item in items if item.get("name") == name]
-        return self._identity_record(matches[0]) if len(matches) == 1 else None
+        if len(matches) != 1:
+            return None
+        return self._identity_record(matches[0])
 
     def find_agent_id(self, name: str) -> str | None:
         match = self.find_agent(name)
         return match["id"] if match else None
 
-    def matches_agent(self, recipient: dict) -> bool:
+    def matches_agent(self, recipient: dict, *, linux_platform: str | None = None) -> bool:
         agent_id = recipient.get("id")
         if not isinstance(agent_id, str) or not is_agent_id(agent_id):
             return False
-        # Verify the recorded ID; never look up a replacement by name.
+        # Query and verify the recorded ID only. Never look up a replacement
+        # by name or assume that a Linux-like string identifies the platform.
         items = self._agents({"agents_list": agent_id, "limit": 2})
         matches = [item for item in items if str(item.get("id")) == agent_id]
-        return len(matches) == 1 and self._identity_record(matches[0]) == recipient
+        if len(matches) != 1 or not (identity := self._identity_record(matches[0])):
+            return False
+        if linux_platform is not None:
+            os_info = matches[0].get("os")
+            platform = os_info.get("platform") if isinstance(os_info, dict) else None
+            if (linux_platform not in LINUX_TRIAGE_PLATFORMS or not isinstance(platform, str)
+                    or platform.casefold() != linux_platform):
+                return False
+            identity["platform"] = linux_platform
+        return identity == recipient
 
     def active_response(self, agent_id: str, command: str, arguments: list[str]) -> dict:
         """PUT /active-response?agents_list=<id> (формат Wazuh 4.7.4, verified

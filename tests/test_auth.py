@@ -395,7 +395,26 @@ def test_admin_works_with_assigned_incident_without_takeover(client, db_session)
     assert detail["analyst"]["username"] == "analyst1"
 
 
-def test_playbook_description_in_manual_preview_only(client, db_session, engine, monkeypatch):
+def _enable_fixture_triage(db, monkeypatch, tmp_path, wazuh_mock, host, agent_id):
+    import json
+
+    from app.config import settings
+    from app.models import Asset
+
+    asset = db.query(Asset).filter_by(name=host).one()
+    agent = next(item for item in wazuh_mock.agents if item["id"] == agent_id and item["name"] == host)
+    agent["os"] = {"platform": "kali"}
+    registered = agent.setdefault("dateAdd", "2026-01-02T00:00:00Z")
+    root = tmp_path / "fixture-reports"
+    root.mkdir(mode=0o700)
+    (root / agent_id).mkdir(mode=0o700)
+    monkeypatch.setattr(settings, "triage_report_root", str(root))
+    monkeypatch.setattr(settings, "triage_allowed_targets", json.dumps({
+        str(asset.id): {"asset_name": host, "agent_id": agent_id, "registered_at": registered, "platform": "kali"},
+    }))
+
+
+def test_playbook_description_in_manual_preview_only(client, db_session, engine, monkeypatch, tmp_path, wazuh_mock):
     """Текст playbook доступен в операторском превью, а не как разрешение от модели."""
     from sqlalchemy.orm import sessionmaker
 
@@ -420,6 +439,7 @@ def test_playbook_description_in_manual_preview_only(client, db_session, engine,
         )
     )
     db_session.commit()
+    _enable_fixture_triage(db_session, monkeypatch, tmp_path, wazuh_mock, "test-host", "099")
 
     async def fake_analyze(context):
         return {"description": "d", "attack_type": "brute_force", "confidence": 0.9,
@@ -454,7 +474,7 @@ def test_playbook_description_in_manual_preview_only(client, db_session, engine,
     assert db_session.query(ResponseAction).count() == 0
 
 
-def test_execute_action_permissions(client, db_session):
+def test_execute_action_permissions(client, db_session, monkeypatch, tmp_path, wazuh_mock):
     """Ручной запуск действия (stage-15): владелец-аналитик может, чужой — 403,
     критический актив для аналитика → pending_confirmation, админ подтверждает."""
     from app.models import Asset, CorrelationRule, Incident, Playbook
@@ -485,6 +505,7 @@ def test_execute_action_permissions(client, db_session):
         )
     )
     db_session.commit()
+    _enable_fixture_triage(db_session, monkeypatch, tmp_path, wazuh_mock, "mail-prod-01", "001")
 
     # инцидент на критическом активе (агент = имя актива из инвентаря)
     client.post(f"{API}/ingest/wazuh", json={

@@ -1,0 +1,6 @@
+{
+  "agent_id": "017",
+  "endpoint": "https://10.77.0.10/api/v1/internal/triage-report",
+  "ca_file": "/etc/siem-triage/lab-ca.pem",
+  "key_file": "/etc/siem-triage/agent-report.key"
+}

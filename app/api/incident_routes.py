@@ -7,7 +7,7 @@
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Response
 from sqlalchemy import String, case, cast, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -19,7 +19,7 @@ from app.api.common import (
     get_incident_or_404,
 )
 from app.db import get_db
-from app.models import AnalysisJob, Asset, Incident, ResponsePlan, User
+from app.models import AnalysisJob, Asset, Incident, ResponseAction, ResponsePlan, User
 from app.schemas import (
     AnalysisJobOut, ExecuteActionIn, IncidentDetailOut, IncidentOut, IncidentPageOut, IncidentStatusIn,
     PrepareActionIn, ReportedCauseOut, ResponsePlanOut,
@@ -35,6 +35,7 @@ from app.services.response_plans import (
 )
 from app.services.network_zones import resolve_source_zones
 from app.services.llm_contract import incident_source_cause
+from app.services.triage_artifacts import ensure_triage_route, final_view, prepare_triage_route
 
 router = APIRouter()
 
@@ -332,7 +333,8 @@ def prepare_action(
         reason = "Для действия нет поддерживаемого сценария исполнения."
     else:
         try:
-            route = prepare_route(response_scope(incident, action))
+            scope = response_scope(incident, action)
+            route = prepare_triage_route(scope) if action == "collect_evidence" else prepare_route(scope)
         except PlanUnavailable as exc:
             reason = str(exc)
         else:
@@ -412,6 +414,11 @@ def _submit_action(
         raise HTTPException(status_code=409, detail="События или цель изменились. Подготовьте новый план.")
 
     action, by = plan.action, user.username
+    if action == "collect_evidence":
+        try:
+            ensure_triage_route(plan.route)
+        except PlanUnavailable as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
     playbook_fields = {
         "playbook": playbook.name, "playbook_description": playbook.description,
         "playbook_steps": playbook.steps,
@@ -449,6 +456,25 @@ def execute_action(
 ):
     """Submit one prepared plan that does not require the administrator route."""
     return _submit_action(db, incident_id, payload, user, admin_confirmation=False)
+
+
+@router.get("/incidents/{incident_id}/triage/{attempt_id}")
+def triage_result(
+    incident_id: int, attempt_id: int, response: Response,
+    db: Session = Depends(get_db), user: User = Depends(get_current_user),
+):
+    """Read only this analyst's recorded attempt, on the pinned protected asset."""
+    incident = lock_incident(db, incident_id)
+    if incident is None:
+        raise HTTPException(status_code=404, detail="Инцидент не найден.")
+    _ensure_incident_access(incident, user, assign=False)
+    record = db.get(ResponseAction, attempt_id, populate_existing=True)
+    result = final_view(db, incident, record, user.id) if record is not None else None
+    if result is None:
+        raise HTTPException(status_code=404, detail="Отчёт ограниченного Трианжа не найден.")
+    response.headers["Cache-Control"] = "no-store"
+    db.commit()
+    return result
 
 
 @router.post("/incidents/{incident_id}/reset-actions")

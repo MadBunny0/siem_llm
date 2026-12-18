@@ -227,15 +227,15 @@ PLAYBOOKS = [
     },
     {
         "name": "collect_evidence",
-        "description": "Сбор и сохранение доказательств по инциденту",
+        "description": "Ограниченный Linux-Трианж для допущенного актива",
         "trigger_conditions": {"attack_type": ["monitor", "collect_evidence"]},
         "allowed_actions": ["collect_evidence"],
         "steps": [
-            {"action": "collect_evidence", "target": "{{incident}}", "tool": "audit"}
+            {"action": "collect_evidence", "target": "{{incident}}", "tool": "linux_triage"}
         ],
         "success_criteria": [
-            "Снимки событий и результатов анализа сохранены для расследования",
-            "Материалы инцидента доступны в журнале аудита",
+            "Получен и проверен ограниченный отчёт подтверждённого Linux-агента",
+            "Состав отчёта и состояние сбора зафиксированы в аудите",
         ],
         "priority": 1,
         "is_active": True,

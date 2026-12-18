@@ -1,0 +1,13 @@
+# Optional local override for already provisioned and authorized lab agents.
+services:
+  api:
+    environment:
+      TRIAGE_REPORT_ROOT: /run/siem/triage-reports
+      TRIAGE_ALLOWED_TARGETS: "${TRIAGE_ALLOWED_TARGETS:?Specify approved Linux asset/agent and exact platform bindings}"
+    volumes:
+      - type: bind
+        source: "${SIEM_TRIAGE_READONLY_MOUNT:?Provide the protected lab report-only directory}"
+        target: /run/siem/triage-reports
+        read_only: true
+        bind:
+          create_host_path: false

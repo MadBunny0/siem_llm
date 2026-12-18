@@ -28,6 +28,7 @@ import ResponsesView from './components/ResponsesView.jsx';
 import { request } from './api.js';
 import { AssessmentEvidence, FailedAnalysis, SourceReportedCause } from './components/AssessmentEvidence.jsx';
 import { ActionPlanPreview } from './components/ActionPlanPreview.jsx';
+import { TriageArtifacts, TRIAGE_PROFILE } from './components/TriageArtifacts.jsx';
 import { actionPlanRequest, reactionStateLabel, resetOutcomeMessage } from './lib/actionPlans.js';
 import { ANALYSIS_BLOCK_LABELS, TABS, TAB_META, latestAnalysis } from './constants.js';
 
@@ -306,6 +307,11 @@ export default function App({ user, onLogout }) {
   // { [action]: { mode, at, by } } и видны всем операторам, а не только
   // в localStorage того, кто запускал.
   const manualRuns = incidentDetail?.manual_actions || {};
+  const triageMark = manualRuns.collect_evidence;
+  const currentTriage = incidentDetail?.id === selected?.id &&
+    Number.isInteger(analysisVersion) && triageMark?.triage_profile === TRIAGE_PROFILE &&
+    Number.isInteger(triageMark.attempt_id) && triageMark.attempt_id > 0;
+  const collectPlan = actionPlans.some(plan => plan.action === 'collect_evidence');
 
   const tabMeta = TAB_META[activeTab] || TAB_META.incidents;
   // [6] бейдж источника для свежего результата анализа
@@ -478,7 +484,9 @@ export default function App({ user, onLogout }) {
       });
       if (selectedIdRef.current !== incidentId) return;
       const state = result?.execution?.state;
-      const message = reactionStateLabel(state);
+      const message = previewPlan.action === 'collect_evidence' && state === 'manager_accepted'
+        ? 'Команда принята менеджером. Ожидание отчёта.'
+        : reactionStateLabel(state);
       if (state === 'manager_accepted' || state === 'confirmed') {
         showToast(message);
       } else {
@@ -906,8 +914,18 @@ export default function App({ user, onLogout }) {
                     </button>
                   )}
                 </div>
+                <button type="button" className="pb-action-btn"
+                  disabled={!!triageMark || actionBlocked}
+                  onClick={() => prepareAction('collect_evidence')}>
+                  {collectPlan ? 'Открыть маршрут сбора артефактов Linux' : 'Подготовить сбор артефактов Linux'}
+                </button>
+                {currentTriage && (
+                  <TriageArtifacts key={`${selected.id}:${analysisVersion}:${triageMark.attempt_id}`}
+                    incidentId={selected.id} attemptId={triageMark.attempt_id}
+                    state={triageMark.triage_state} />
+                )}
                 <div className="playbook-actions-grid">
-                  {PLAYBOOK_ACTIONS.map(action => {
+                  {PLAYBOOK_ACTIONS.filter(action => action !== 'collect_evidence').map(action => {
                     const mark = manualRuns[action];
                     const hasPlan = actionPlans.some(plan => plan.action === action);
                     return (
@@ -927,7 +945,8 @@ export default function App({ user, onLogout }) {
                   <div className="playbook-actions-done">
                     {Object.entries(manualRuns).map(([action, info]) => (
                       <span key={action} className="chip">
-                        {actionShortLabel(action)} — {reactionStateLabel(info?.state)}
+                        {actionShortLabel(action)} — {info?.triage_profile === TRIAGE_PROFILE &&
+                              info?.state === 'manager_accepted' ? 'см. статус отчёта' : reactionStateLabel(info?.state)}
                         {info?.target ? ` · ${info.target}` : ''}
                       </span>
                     ))}

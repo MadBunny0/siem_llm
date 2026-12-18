@@ -1,3 +1,4 @@
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -55,6 +56,13 @@ class Settings(BaseSettings):
     wazuh_api_verify_tls: bool = False
     # таймаут вызова Wazuh API (сек): реакции быстрые, долгих операций нет
     wazuh_api_timeout_seconds: int = 15
+
+    # Explicitly enabled by a lab operator; no implicit target or mount.
+    triage_report_root: str = ""
+    triage_allowed_targets: str = ""
+    # Optional signed HTTPS return for one dedicated lab agent. No default key.
+    triage_report_receiver_agent_id: str = ""
+    triage_report_receiver_key: SecretStr = SecretStr("")
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

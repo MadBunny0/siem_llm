@@ -367,13 +367,8 @@ def test_analysis_context_curated_ecs_and_events_total(client, db_session, engin
     assert captured["severity"] == stored["severity"]
 
 
-def test_manual_playbook_execution_for_high(client, db_session, engine, monkeypatch, wazuh_mock):
-    """stage-17/23: для инцидента high анализ только рекомендует (manual_run),
-    действие выполняет оператор через POST /execute-action — stage-23:
-    исполнение всегда реальное. collect_evidence теперь физическое
-    (правка заказчика 2026-11-29): AR-команда !collect-evidence.sh на ВМ
-    актива + внутренний снимок. Анализ выполняется в фоне (stage-18): POST
-    /analyze отвечает scheduled, результат — в БД."""
+def test_legacy_collection_is_not_dispatched_without_an_approved_triage_profile(client, db_session, engine, monkeypatch, wazuh_mock):
+    """A legacy playbook cannot run the collector without an enrolled Linux profile."""
     from sqlalchemy.orm import sessionmaker
 
     from app.models import Analysis, Asset
@@ -409,20 +404,12 @@ def test_manual_playbook_execution_for_high(client, db_session, engine, monkeypa
     ).status_code in {200, 201}
     prepared = prepare_response(client, incident_id, "collect_evidence")
     assert prepared.status_code == 200
-    run = submit_response(client, incident_id, prepared.json()["plan"])
-    assert run.status_code == 200
-    body = run.json()
-    assert body["validation"]["approved"] is True
-    # collect_evidence физическое (правка №3, 2026-11-29): AR-команда на ВМ
-    # актива + внутренний снимок в реакции
-    assert body["execution"]["executed"] is False
-    assert body["execution"]["state"] == "manager_accepted"
-    assert body["execution"]["mode"] == "real"
-    assert body["execution"]["snapshot"]["incident_id"] == incident_id
-    requests = [payload for method, path, payload in wazuh_mock.requests
-                if method == "PUT" and path.startswith("/active-response")]
-    assert len(requests) == 1
-    assert requests[0]["command"] == "!collect-evidence.sh"
+    body = prepared.json()
+    assert body["plan"] is None
+    assert body["execution"]["state"] == "not_started"
+    assert "Трианж" in body["execution"]["result"]
+    assert "snapshot" not in body["execution"]
+    assert not [request for request in wazuh_mock.requests if request[0] == "PUT"]
 
 
 def test_analyze_incident_llm_unavailable(client, db_session, engine, monkeypatch):
