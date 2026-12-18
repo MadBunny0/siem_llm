@@ -9,12 +9,13 @@ from app.models import Incident, ResponseAction, User
 from app.schemas import ResponsesStateAction, ResponsesStateItem
 from app.services.auth import get_current_user
 from app.services.execution import LEGACY_UNVERIFIED, NOT_STARTED, WAZUH_AR_COMMANDS
-from app.services.validation import PASSIVE_ACTIONS
+from app.services.validation import PASSIVE_ACTIONS, RETIRED_ACTIONS
+from app.services.vpn_control import VPN_ACTION
 
 router = APIRouter()
 
 # действия, попадающие в сводку: активные AR-реакции + пассивные отметки
-TRACKED_ACTIONS = set(WAZUH_AR_COMMANDS) | PASSIVE_ACTIONS
+TRACKED_ACTIONS = set(WAZUH_AR_COMMANDS) | PASSIVE_ACTIONS | RETIRED_ACTIONS | {VPN_ACTION}
 
 
 @router.get("/responses/state", response_model=list[ResponsesStateItem])

@@ -2,7 +2,7 @@ import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ActionPlanPreview } from './ActionPlanPreview.jsx';
-import { resetOutcomeMessage } from '../lib/actionPlans.js';
+import { reactionStateLabel, reactionSucceeded, resetOutcomeMessage } from '../lib/actionPlans.js';
 
 const plan = {
   id: 76,
@@ -56,4 +56,52 @@ it('does not tell the operator that manager acceptance or VPN reset verified an 
   expect(toast).toContain('Откат принят менеджером, исполнение не подтверждено: 1');
   expect(toast).toContain('Откат недоступен: 1. Повторная команда не отправлена');
   expect(toast).not.toContain('Откат подтверждён:');
+});
+
+const vpn = {
+  profile: 'openvpn-community-v1', server: 'lab-vpn', account: 'fixture-user',
+  certificate_serial: '123', certificate_fingerprint: 'a'.repeat(64),
+};
+const vpnPlan = {...plan, action: 'terminate_vpn', target: vpn.account, agent_id: null, agent_name: null, vpn};
+
+it('shows the pinned server and certificate, then submits only the saved administrator plan', () => {
+  const onDispatch = vi.fn();
+  const { rerender } = render(<ActionPlanPreview plan={vpnPlan} version={12} isAdmin={false} onDispatch={onDispatch} />);
+  expect(screen.queryByRole('button', {name: 'Подтвердить и отправить'})).toBeNull();
+  rerender(<ActionPlanPreview plan={vpnPlan} version={12} isAdmin onDispatch={onDispatch} />);
+  expect(screen.getByText('lab-vpn')).toBeVisible();
+  expect(screen.getByText('123')).toBeVisible();
+  expect(screen.getByText('a'.repeat(64))).toBeVisible();
+  expect(screen.getByText(/серверный запрет VPN-доступа/)).toBeVisible();
+  expect(screen.queryByText('Агент-получатель')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Подтвердить и отправить' }));
+  expect(onDispatch).toHaveBeenCalledExactlyOnceWith({
+    path: 'confirm-action',
+    body: {plan_id: 76, analysis_version: 12, action: 'terminate_vpn'},
+  });
+});
+
+it.each([
+  {...plan, action: 'terminate_vpn'},
+  {...vpnPlan, requires_confirmation: false},
+  {...vpnPlan, target: 'other-identity'},
+  {...vpnPlan, vpn: {...vpn, certificate_serial: ''}},
+  {...vpnPlan, vpn: {...vpn, certificate_fingerprint: 'wrong'}},
+  {...plan, action: 'disable_account'},
+])('never submits historical or incomplete saved plans', candidate => {
+  const onDispatch = vi.fn();
+  render(<ActionPlanPreview plan={candidate} version={12} isAdmin onDispatch={onDispatch} />);
+  expect(screen.queryByRole('button', {name: /Подтвердить и отправить|Отправить команду/})).toBeNull();
+  expect(onDispatch).not.toHaveBeenCalled();
+});
+
+it('does not present a partial, unknown or legacy manager receipt as VPN success', () => {
+  for (const state of ['vpn_session_disconnected','vpn_blocked_no_session']) {
+    expect(reactionSucceeded('terminate_vpn', state)).toBe(true);
+  }
+  for (const state of ['manager_accepted','confirmed','vpn_blocked_session_unverified','vpn_revoke_unknown','not_started']) {
+    expect(reactionSucceeded('terminate_vpn', state)).toBe(false);
+  }
+  expect(reactionStateLabel('vpn_blocked_session_unverified')).toMatch(/заблокирован, разрыв сессии не подтверждён/);
+  expect(reactionStateLabel('vpn_revoke_unknown')).toMatch(/разрыв сессии не запускался/);
 });

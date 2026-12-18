@@ -121,8 +121,8 @@ def legacy_record(db, incident_id, action, metadata):
 
 
 def test_confirm_consumes_only_exact_plan_and_ignores_replay(client, db_session, mock_api):
-    incident_id = seed_incident(db_session, critical=True, actions=("block_ip", "terminate_vpn"))
-    version = version_analysis(db_session, incident_id, actions="block_ip, terminate_vpn")
+    incident_id = seed_incident(db_session, critical=True, actions=("block_ip", "isolate_host"))
+    version = version_analysis(db_session, incident_id, actions="block_ip, isolate_host")
     prepared = prepare(client, incident_id, version=version)
     assert prepared.status_code == 200
     plan = prepared.json()["plan"]
@@ -134,7 +134,7 @@ def test_confirm_consumes_only_exact_plan_and_ignores_replay(client, db_session,
         "target": "192.0.2.10", "asset_name": "mail-prod-01", "agent_id": "001",
         "agent_name": "mail-prod-01",
     }
-    other_plan = prepare(client, incident_id, action="terminate_vpn", version=version).json()["plan"]
+    other_plan = prepare(client, incident_id, action="isolate_host", version=version).json()["plan"]
     detail = client.get(f"{API}/incidents/{incident_id}").json()
     assert detail["analysis_version"] == version
     assert {row["id"] for row in detail["action_plans"]} == {plan["id"], other_plan["id"]}
@@ -143,7 +143,7 @@ def test_confirm_consumes_only_exact_plan_and_ignores_replay(client, db_session,
     base = f"{API}/incidents/{incident_id}"
     assert client.post(f"{base}/execute-action", json=plan_payload(plan)).status_code == 409
     assert client.post(
-        f"{base}/confirm-action", json=plan_payload(plan, action="terminate_vpn"),
+        f"{base}/confirm-action", json=plan_payload(plan, action="isolate_host"),
     ).status_code == 409
     assert client.post(
         f"{base}/confirm-action", json=plan_payload(plan, analysis_version=0),

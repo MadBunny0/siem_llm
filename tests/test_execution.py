@@ -113,7 +113,6 @@ def incident_with_evidence(db):
 
 @pytest.mark.parametrize("action, expected", [
     ("block_ip", "192.0.2.10"),
-    ("disable_account", "operator-example"),
     ("terminate_vpn", "operator-example"),
     ("isolate_host", "mail-prod-01"),
     ("monitor", "incident_id"),

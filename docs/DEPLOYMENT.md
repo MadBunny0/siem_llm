@@ -111,7 +111,7 @@ healthcheck'ами. Последующие запуски — минуты.
 | Пользователи | `analyst1/analyst123`, `analyst2/analyst123` (аналитики), `soc_lead/soclead123` (администратор) |
 | Активы | 5 шт. (`mail-prod-01`, `db-primary-01` — critical; `fw-edge-01`, `app-web-01` — high; `wks-finance-12` — medium) |
 | Правила корреляции | 7 шт. по MITRE ATT&CK (T1110, T1110.003, T1046, T1068/T1548, T1190, T1204, T1048) |
-| Playbooks | 5 шт. (block_ip, disable_account, isolate_host, collect_evidence, monitor) с критериями успешного завершения |
+| Playbooks | 5 шт. (block_ip, isolate_host, collect_evidence, monitor, terminate_vpn) с критериями успешного завершения |
 | Политика DVE | 4 уровня (validation_policy) |
 
 ### Проверка после запуска

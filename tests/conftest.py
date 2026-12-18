@@ -23,9 +23,14 @@ os.environ["DATABASE_URL"] = "postgresql+psycopg://blocked@127.0.0.1:1/blocked"
 os.environ["WAZUH_API_URL"] = "https://blocked.invalid"
 os.environ["OLLAMA_URL"] = "https://blocked.invalid"
 os.environ["LLM_API_KEY"] = ""
+# An operator's .env may point at a real VPN. Ordinary tests never do.
+for key in ("VPN_CONTROL_URL", "VPN_CONTROL_SERVER_ID", "VPN_CONTROL_CA",
+            "VPN_CONTROL_CLIENT_CERT", "VPN_CONTROL_CLIENT_KEY"):
+    os.environ[key] = ""
 os.environ.pop("PGPASSWORD", None)
 
 import app.services.wazuh_api as wazuh_api
+from app.services import vpn_control
 from app.config import settings
 from app.db import get_db
 from app.main import app
@@ -169,6 +174,7 @@ def _reject_real_http(monkeypatch):
         return denied(*args, **kwargs)
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", denied)
+    monkeypatch.setattr(vpn_control, "_tls", denied)  # Do not replace stdlib TLS for the isolated triage tests.
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", denied_async)
 
 

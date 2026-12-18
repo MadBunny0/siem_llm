@@ -44,8 +44,7 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     token_expire_minutes: int = 480
 
-    # Wazuh Manager API (stage-23): активные реакции playbook (block_ip /
-    # disable_account / isolate_host) уходят в PUT /active-response менеджера,
+    # Wazuh Manager API: block_ip / isolate_host уходят в PUT /active-response менеджера,
     # менеджер доставляет команду wazuh-агенту на ВМ актива (docs/E2E_STAND.md).
     # Self-signed сертификат менеджера — verify_tls=False по умолчанию.
     # Учётка wazuh/wazuh — дефолт стенда (read-only роль включает
@@ -63,6 +62,14 @@ class Settings(BaseSettings):
     # Optional signed HTTPS return for one dedicated lab agent. No default key.
     triage_report_receiver_agent_id: str = ""
     triage_report_receiver_key: SecretStr = SecretStr("")
+
+    # Dedicated private mTLS controller on an enrolled OpenVPN host. Disabled
+    # unless explicitly configured; never use the legacy Wazuh process kill.
+    vpn_control_url: str = ""
+    vpn_control_server_id: str = ""
+    vpn_control_ca: str = ""
+    vpn_control_client_cert: str = ""
+    vpn_control_client_key: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

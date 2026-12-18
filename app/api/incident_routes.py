@@ -28,14 +28,15 @@ from app.services.audit import audit
 from app.services.auth import get_current_user, require_admin
 from app.services.analysis_jobs import enqueue, existing_request, job_info, latest_job, process_job
 from app.services.execution import (
-    LIVE_ATTEMPT_STATES, WAZUH_AR_COMMANDS, claim_response, dispatch_response, undo_incident_real_actions,
+    LIVE_ATTEMPT_STATES, VPN_KEEP_MARKS, claim_response, dispatch_response, supports_response, undo_incident_real_actions,
 )
 from app.services.response_plans import (
-    PlanUnavailable, analysis_version, lock_incident, prepare_route, public_plan, response_scope,
+    PlanUnavailable, analysis_version, displayable_plan, lock_incident, prepare_route, public_plan, response_scope,
 )
 from app.services.network_zones import resolve_source_zones
 from app.services.llm_contract import incident_source_cause
 from app.services.triage_artifacts import ensure_triage_route, final_view, prepare_triage_route
+from app.services.vpn_control import VPN_ACTION, VPNControlError, ensure_vpn_route, prepare_vpn_route
 
 router = APIRouter()
 
@@ -198,7 +199,9 @@ def incident_detail(
                 ResponsePlan.state == "prepared",
             ).order_by(ResponsePlan.id.desc())
         )
-        detail.action_plans = [ResponsePlanOut.model_validate(public_plan(plan)) for plan in plans]
+        detail.action_plans = [
+            ResponsePlanOut.model_validate(public_plan(plan)) for plan in plans if displayable_plan(plan)
+        ]
     return detail
 
 
@@ -329,12 +332,19 @@ def prepare_action(
     plan, reason = None, None
     if not (validation["approved"] or pending):
         reason = validation["reason"]
-    elif playbook is None or action not in WAZUH_AR_COMMANDS:
+    elif playbook is None or not supports_response(action):
         reason = "Для действия нет поддерживаемого сценария исполнения."
     else:
         try:
             scope = response_scope(incident, action)
-            route = prepare_triage_route(scope) if action == "collect_evidence" else prepare_route(scope)
+            if action == VPN_ACTION:
+                route = prepare_vpn_route(scope)
+            elif action == "collect_evidence":
+                route = prepare_triage_route(scope)
+            else:
+                route = prepare_route(scope)
+        except VPNControlError:
+            reason = "Не подтверждена привязка актива и сертификата у настроенного VPN-сервера."
         except PlanUnavailable as exc:
             reason = str(exc)
         else:
@@ -393,6 +403,8 @@ def _submit_action(
         raise HTTPException(status_code=409, detail="План не соответствует выбранному действию.")
     if plan.state != "prepared":
         raise HTTPException(status_code=409, detail="План уже использован или заменён.")
+    if not supports_response(plan.action) or not displayable_plan(plan):
+        raise HTTPException(status_code=409, detail="Этот маршрут больше не поддерживается. Подготовьте новый план.")
     if analysis_version(db, incident_id) != plan.analysis_version:
         raise HTTPException(status_code=409, detail="Анализ обновился. Подготовьте новый план.")
     if plan.requires_confirmation != admin_confirmation:
@@ -414,6 +426,13 @@ def _submit_action(
         raise HTTPException(status_code=409, detail="События или цель изменились. Подготовьте новый план.")
 
     action, by = plan.action, user.username
+    if action == VPN_ACTION:
+        if not admin_confirmation:
+            raise HTTPException(status_code=409, detail="Для блокировки VPN нужно подтверждение администратора.")
+        try:
+            ensure_vpn_route(plan.route)
+        except VPNControlError:
+            raise HTTPException(status_code=409, detail="Привязка VPN изменилась или недоступна. Подготовьте новый план.") from None
     if action == "collect_evidence":
         try:
             ensure_triage_route(plan.route)
@@ -423,10 +442,10 @@ def _submit_action(
         "playbook": playbook.name, "playbook_description": playbook.description,
         "playbook_steps": playbook.steps,
     }
-    attempt = claim_response(db, incident, plan, by)
+    attempt = claim_response(db, incident, plan, by, admin_confirmed=admin_confirmation)
     if attempt is None:
         raise HTTPException(status_code=409,
-                            detail="Для этой цели уже есть попытка с неподтверждённым эффектом. Повтора нет.")
+                            detail="Для этой цели уже зарегистрирована попытка. Повтора нет.")
     attempt_id, metadata = attempt
     execution = dispatch_response(db, incident_id, action, attempt_id, metadata, validation,
                                   playbook_fields, confirmed_by=by if admin_confirmation else None)
@@ -492,7 +511,7 @@ def reset_actions(
     _ensure_incident_access(incident, user, assign=False)
     marks = {
         action: mark for action, mark in (incident.manual_actions or {}).items()
-        if isinstance(mark, dict) and mark.get("state") in LIVE_ATTEMPT_STATES
+        if isinstance(mark, dict) and mark.get("state") in (LIVE_ATTEMPT_STATES | VPN_KEEP_MARKS)
     }
     incident.manual_actions = marks
     audit("incident_actions_reset", {"by": by, "undo": undo_results},

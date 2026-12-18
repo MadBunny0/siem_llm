@@ -218,7 +218,7 @@ scp wazuh/ar/*.sh operator@192.168.56.102:/tmp/
 на каждой ВМ:
 
 ```bash
-sudo install -m 750 /tmp/block-ip.sh /tmp/lock-account.sh /tmp/isolate-host.sh \
+sudo install -m 750 /tmp/block-ip.sh /tmp/isolate-host.sh \
   /var/ossec/active-response/bin/
 ```
 

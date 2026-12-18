@@ -53,7 +53,6 @@ def test_modern_result_is_normalized_only_after_validation():
     ("False Positive", "valid_action"),
     ("True Positive", "isolate_host"),
     ("True Positive", "collect_evidence,block_ip"),
-    ("True Positive", "disable_account"),
     ("Pending", "collect_evidence"),
     ("False Positive", "monitor"),
 ])
@@ -65,7 +64,7 @@ def test_permitted_verdict_action_pairs(verdict, action):
     ("Pending", "valid_action"), ("Pending", "block_ip"),
     ("Pending", "monitor,isolate_host"), ("False Positive", "disable_account"),
     ("True Positive", "valid_action"), ("False Positive", "valid_action,monitor"),
-    ("True Positive", "terminate_vpn"), ("Pending", ""),
+    ("True Positive", "disable_account"), ("True Positive", "terminate_vpn"), ("Pending", ""),
     ("Pending", "monitor,"), ("Pending", "monitor,,collect_evidence"),
     ("Pending", "monitor, monitor"), ("Pending", ["monitor"]),
     ("Pending", "MONITOR"), ("Pending", None),

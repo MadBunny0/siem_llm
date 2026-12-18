@@ -6,6 +6,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Analysis, Incident, ResponsePlan
+from app.services.validation import is_retired_action
+from app.services.vpn_control import VPN_ACTION, valid_vpn_route
 from app.services.wazuh_api import WazuhAPIError, WazuhClient, is_agent_id, manager_identity
 
 
@@ -82,7 +84,8 @@ def response_scope(incident: Incident, action: str) -> dict:
         raise PlanUnavailable("События содержат разные ID агентов")
     if action == "block_ip":
         candidates = source_ips
-    elif action in {"disable_account", "terminate_vpn"}:
+    elif action == VPN_ACTION:
+        # Evidence can contradict the verified VPN inventory, not supply a route.
         candidates = accounts
     elif action == "isolate_host":
         candidates = {asset.name}
@@ -116,18 +119,38 @@ def prepare_route(scope: dict) -> dict:
     return {"scope": scope, "recipient": recipient, "manager": manager_identity()}
 
 
+def displayable_plan(plan: ResponsePlan) -> bool:
+    if is_retired_action(plan.action):
+        return False
+    if plan.action == VPN_ACTION:
+        return plan.requires_confirmation and valid_vpn_route(plan.route)
+    return True
+
+
 def public_plan(plan: ResponsePlan) -> dict:
-    scope, recipient = plan.route["scope"], plan.route["recipient"]
-    return {
+    scope = plan.route["scope"]
+    preview = {
         "id": plan.id, "action": plan.action, "analysis_version": plan.analysis_version,
         "requires_confirmation": plan.requires_confirmation,
         "target": scope["target"], "asset_name": scope["asset_name"],
         "source_ips": scope["source_ips"],
-        "agent_id": recipient["id"], "agent_name": recipient["name"],
+    }
+    if plan.action == VPN_ACTION:
+        identity = plan.route["vpn"]
+        binding = identity["binding"]
+        return {**preview, "vpn": {"profile": identity["profile"], "server": identity["server"],
+                "account": binding["account"], "certificate_serial": binding["serial"],
+                "certificate_fingerprint": binding["fingerprint"]}}
+    recipient = plan.route["recipient"]
+    return {
+        **preview, "agent_id": recipient["id"], "agent_name": recipient["name"],
         **({"triage_profile": plan.route["triage_profile"]} if plan.route.get("triage_profile") else {}),
     }
 
 
 def plan_fingerprint(route: dict) -> tuple:
-    """Deduplicate unresolved sends to the same manager/recipient/target."""
+    """Deduplicate sends to the same authenticated recipient and target."""
+    if valid_vpn_route(route):
+        identity = route["vpn"]
+        return "vpn:" + identity["server"], identity["binding"]["fingerprint"], identity["binding"]["account"]
     return route["manager"], route["recipient"]["id"], route["scope"]["target"]

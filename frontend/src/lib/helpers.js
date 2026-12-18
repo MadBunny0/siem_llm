@@ -9,7 +9,7 @@ export const STATUS_LABELS = { new: 'OPEN', in_progress: 'IN PROGRESS', closed: 
 
 export const PRIORITY_LABELS = { 1: 'низкий', 2: 'средний', 3: 'высокий', 4: 'критический' };
 
-export const PLAYBOOK_ACTIONS = ['monitor', 'collect_evidence', 'isolate_host', 'block_ip', 'disable_account', 'terminate_vpn'];
+export const PLAYBOOK_ACTIONS = ['monitor', 'collect_evidence', 'isolate_host', 'block_ip', 'terminate_vpn'];
 
 export function priorityLabel(priority) {
   if (priority === null || priority === undefined || priority === '') return '—';
@@ -135,7 +135,7 @@ const ACTION_RU = {
   collect_evidence: 'Сбор и сохранение доказательств по инциденту',
   monitor: 'Наблюдение за инцидентом без активного вмешательства',
   valid_action: 'Разрешённая активность (VA) — проверить и закрыть инцидент без блокировки',
-  terminate_vpn: 'Разрыв VPN-сессии нарушителя (OpenVPN management: kill)',
+  terminate_vpn: 'Подтверждённая блокировка VPN-доступа и разрыв только связанной сессии',
 };
 
 export function actionRuDescription(action) {
@@ -220,7 +220,7 @@ export const RESPONSE_ACTION_RU = {
   monitor: 'Наблюдение',
   collect_evidence: 'Сбор артефактов',
   valid_action: 'Разрешённая активность (VA)',
-  terminate_vpn: 'Разрыв VPN-сессии',
+  terminate_vpn: 'Блокировка VPN-доступа',
 };
 
 // [17] Есть ли среди результатов действия, ожидающие ручного запуска
@@ -357,7 +357,7 @@ const ACTION_SHORT_RU = {
   block_ip: 'Блокировать IP',
   disable_account: 'Отключить учётную запись',
   valid_action: 'Закрыть как VA',
-  terminate_vpn: 'Разорвать VPN',
+  terminate_vpn: 'Заблокировать VPN-доступ',
 };
 
 export function actionShortLabel(action) {

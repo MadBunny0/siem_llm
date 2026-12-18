@@ -176,6 +176,14 @@ class SourceZoneOut(BaseModel):
     cidr: str | None = None
 
 
+class VPNPlanIdentityOut(BaseModel):
+    profile: str
+    server: str
+    account: str
+    certificate_serial: str
+    certificate_fingerprint: str
+
+
 class ResponsePlanOut(BaseModel):
     id: int
     action: str
@@ -184,8 +192,9 @@ class ResponsePlanOut(BaseModel):
     target: str
     asset_name: str
     source_ips: list[str] = Field(default_factory=list)
-    agent_id: str
-    agent_name: str
+    agent_id: str | None = None
+    agent_name: str | None = None
+    vpn: VPNPlanIdentityOut | None = None
 
 
 class AnalysisJobOut(BaseModel):

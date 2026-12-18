@@ -1,29 +1,28 @@
 """Submit only frozen response plans and record attempts before transport."""
 
 from datetime import datetime, timezone
+from hashlib import sha256
 from uuid import uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
 from app.models import Analysis, Incident, ResponseAction, ResponsePlan
 from app.services.audit import audit
 from app.services.response_plans import PlanUnavailable, lock_incident, plan_fingerprint
 from app.services.triage_artifacts import COMMAND as TRIAGE_COMMAND, PROFILE as TRIAGE_PROFILE, ensure_triage_route
-from app.services.validation import PASSIVE_ACTIONS
+from app.services.validation import is_retired_action
+from app.services.vpn_control import VPN_ACTION, VPNControlError, VPNControlRejected, valid_vpn_route, vpn_effect
 from app.services.wazuh_api import WazuhAPIError, WazuhClient, manager_accepted, manager_identity
 
 # Fixed existing response interfaces and the restricted manual Linux profile.
 WAZUH_AR_COMMANDS: dict[str, tuple[str, str, str | None]] = {
     "block_ip": ("!block-ip.sh", "add", "delete"),
-    "disable_account": ("!lock-account.sh", "lock", "unlock"),
     "isolate_host": ("!isolate-host.sh", "add", "delete"),
     # правка заказчика (2026-11-29): физические эффекты для «пассивных»
     # playbook — файл мониторинга и бандл доказательств на ВМ актива
     "monitor": ("!monitor-incident.sh", "start", "stop"),
     "collect_evidence": (TRIAGE_COMMAND, "collect", None),
-    # Разрыв VPN-сессии — одноразовое, необратимое действие.
-    "terminate_vpn": ("!kill-vpn.sh", "kill", None),
 }
 
 NOT_STARTED = "not_started"
@@ -32,6 +31,16 @@ MANAGER_ACCEPTED = "manager_accepted"
 DELIVERY_UNKNOWN = "delivery_unknown"
 LIVE_ATTEMPT_STATES = {DISPATCHING, MANAGER_ACCEPTED, DELIVERY_UNKNOWN}
 LEGACY_UNVERIFIED = "legacy_unverified"
+VPN_REVOKE_UNKNOWN = "vpn_revoke_unknown"
+VPN_BLOCKED_SESSION_UNVERIFIED = "vpn_blocked_session_unverified"
+VPN_SESSION_DISCONNECTED = "vpn_session_disconnected"
+VPN_BLOCKED_NO_SESSION = "vpn_blocked_no_session"
+VPN_VERIFIED_OUTCOMES = {VPN_SESSION_DISCONNECTED, VPN_BLOCKED_NO_SESSION}
+VPN_KEEP_MARKS = VPN_VERIFIED_OUTCOMES | {VPN_REVOKE_UNKNOWN, VPN_BLOCKED_SESSION_UNVERIFIED}
+
+
+def supports_response(action: str) -> bool:
+    return not is_retired_action(action) and (action == VPN_ACTION or action in WAZUH_AR_COMMANDS)
 
 
 def _now() -> str:
@@ -51,6 +60,10 @@ def _mark(incident: Incident, record_id: int, action: str, metadata: dict) -> No
             "triage_profile": TRIAGE_PROFILE,
             "triage_state": report.get("state", "failed" if metadata["state"] == NOT_STARTED else "awaiting"),
         }
+    public_vpn = {}
+    vpn = metadata.get("vpn")
+    if action == VPN_ACTION and isinstance(vpn, dict):
+        public_vpn = {"vpn_revocation": vpn.get("revocation"), "vpn_session": vpn.get("session")}
     incident.manual_actions = {
         **(incident.manual_actions or {}),
         action: {
@@ -60,16 +73,31 @@ def _mark(incident: Incident, record_id: int, action: str, metadata: dict) -> No
             "at": metadata["started_at"],
             "by": metadata.get("requested_by"),
             "target": metadata["target"],
-            "agent_id": metadata["wazuh"]["agent_id"],
+            "agent_id": (metadata.get("wazuh") or {}).get("agent_id"),
             "attempt_id": record_id,
             "rollback_state": (metadata.get("rollback") or {}).get("state"),
             **public_triage,
+            **public_vpn,
         },
     }
 
 
 def _live_attempt(db: Session, incident_id: int, plan: ResponsePlan) -> bool:
     requested_route = plan_fingerprint(plan.route)
+    if plan.action == VPN_ACTION:
+        authority, fingerprint, _ = requested_route
+        # Serialize the *certificate* even when two different incidents refer
+        # to it. Commit the first claim before releasing this PostgreSQL lock.
+        guard = sha256(f"siem:vpn:{authority}:{fingerprint}".encode()).digest()[:8]
+        db.execute(text("SELECT pg_advisory_xact_lock(:guard)"), {"guard": int.from_bytes(guard, "big", signed=True)})
+        identity = ResponseAction.metadata_json["route"]["vpn"]
+        previous = db.scalar(select(ResponseAction.id).where(
+            ResponseAction.action_type == VPN_ACTION,
+            identity["server"].as_string() == plan.route["vpn"]["server"],
+            identity["binding"]["fingerprint"].as_string() == fingerprint,
+            ResponseAction.metadata_json["state"].as_string().in_(VPN_KEEP_MARKS | {DISPATCHING}),
+        ).limit(1))
+        return previous is not None
     for record in db.scalars(
         select(ResponseAction).where(
             ResponseAction.incident_id == incident_id,
@@ -93,9 +121,13 @@ def _live_attempt(db: Session, incident_id: int, plan: ResponsePlan) -> bool:
 
 
 def claim_response(
-    db: Session, incident: Incident, plan: ResponsePlan, requested_by: str,
+    db: Session, incident: Incident, plan: ResponsePlan, requested_by: str, *, admin_confirmed: bool = False,
 ) -> tuple[int, dict] | None:
     """Claim the one plan under the incident lock and durably log the attempt."""
+    if not supports_response(plan.action):
+        return None
+    if plan.action == VPN_ACTION and not (admin_confirmed and plan.requires_confirmation and valid_vpn_route(plan.route)):
+        return None
     if _live_attempt(db, incident.id, plan):
         return None
     triage_id = None
@@ -113,24 +145,31 @@ def claim_response(
         return None
 
     action, route = plan.action, plan.route
-    command, verb, undo_verb = WAZUH_AR_COMMANDS[action]
-    target, recipient = route["scope"]["target"], route["recipient"]
+    target = route["scope"]["target"]
     metadata = {
         "mode": "real", "state": DISPATCHING, "target": target,
         "started_at": _now(), "requested_by": requested_by,
         "plan_id": plan.id, "analysis_version": plan.analysis_version,
         "route": route,
-        "wazuh": {
+    }
+    if action == VPN_ACTION:
+        identity = route["vpn"]
+        metadata["vpn"] = {"operation_id": uuid4().hex, "revocation": "pending", "session": "not_requested"}
+        routed_to = {"vpn_server": identity["server"], "certificate_serial": identity["binding"]["serial"],
+                     "certificate_fingerprint": identity["binding"]["fingerprint"]}
+    else:
+        command, verb, undo_verb = WAZUH_AR_COMMANDS[action]
+        recipient = route["recipient"]
+        routed_to = {"agent_id": recipient["id"]}
+        metadata["wazuh"] = {
             "agent_id": recipient["id"], "agent_name": recipient["name"],
             "command": command, "arguments": _ar_arguments(action, verb, target),
-        },
-    }
-    if triage_id is not None:
-        metadata["triage"] = {"profile": TRIAGE_PROFILE, "request_id": triage_id}
-        metadata["wazuh"]["arguments"] = [verb, str(incident.id), triage_id, recipient["id"]]
-    # Neither read-only triage nor the irreversible VPN action has an undo command.
-    if undo_verb is not None:
-        metadata["undo_arguments"] = _ar_arguments(action, undo_verb, target)
+        }
+        if triage_id is not None:
+            metadata["triage"] = {"profile": TRIAGE_PROFILE, "request_id": triage_id}
+            metadata["wazuh"]["arguments"] = [verb, str(incident.id), triage_id, recipient["id"]]
+        if undo_verb is not None:
+            metadata["undo_arguments"] = _ar_arguments(action, undo_verb, target)
     record = ResponseAction(
         incident_id=incident.id, playbook_id=plan.playbook_id,
         action_type=action, result="Попытка зарегистрирована, доставка ещё не подтверждена.",
@@ -144,7 +183,7 @@ def claim_response(
         "response_dispatch_recorded",
         {"attempt_id": record_id, "plan_id": plan.id, "action": action,
          "analysis_version": plan.analysis_version, "target": target,
-         "asset_id": route["scope"]["asset_id"], "agent_id": recipient["id"], "by": requested_by},
+         "asset_id": route["scope"]["asset_id"], **routed_to, "by": requested_by},
         db=db, incident_id=incident.id,
     )
     db.commit()  # No command may be sent before this commit succeeds.
@@ -204,12 +243,110 @@ def _record_analysis_result(
     analysis.response_raw = raw
 
 
+def _vpn_stage(db: Session, incident_id: int, record_id: int, *, event: str,
+               expected: str, expected_session: str, changes: dict, state: str, detail: str) -> dict | None:
+    incident = lock_incident(db, incident_id)
+    record = db.get(ResponseAction, record_id, populate_existing=True)
+    if not (incident and record and record.incident_id == incident_id and record.action_type == VPN_ACTION):
+        return None
+    saved = record.metadata_json or {}
+    job = saved.get("vpn")
+    if not (
+        valid_vpn_route(saved.get("route")) and isinstance(job, dict)
+        and job.get("revocation") == expected and job.get("session") == expected_session
+        and isinstance(operation_id := job.get("operation_id"), str) and len(operation_id) == 32
+        and all(char in "0123456789abcdef" for char in operation_id)
+    ):
+        return None
+    scope = saved["route"]["scope"]
+    identity = saved["route"]["vpn"]
+    record.metadata_json = {
+        **saved, "vpn": {**job, **changes}, "state": state, "delivery_detail": detail,
+    }
+    record.result = detail
+    marker = (incident.manual_actions or {}).get(VPN_ACTION) or {}
+    if marker.get("attempt_id") == record_id:
+        _mark(incident, record_id, VPN_ACTION, record.metadata_json)
+    audit(event, {"attempt_id": record_id, "action": VPN_ACTION, "by": saved.get("requested_by"),
+                  "asset_id": scope["asset_id"], "target": scope["target"],
+                  "server": identity["server"], "certificate_serial": identity["binding"]["serial"],
+                  "certificate_fingerprint": identity["binding"]["fingerprint"], **changes},
+          db=db, incident_id=incident_id)
+    committed = record.metadata_json
+    db.commit()  # A durable stage, never just a transient transport response.
+    return committed
+
+
+def _dispatch_vpn(db: Session, incident_id: int, record_id: int) -> dict | None:
+    saved = _vpn_stage(db, incident_id, record_id, event="vpn_revocation_requested", expected="pending", expected_session="not_requested",
+                       changes={"revocation": "requested"}, state=DISPATCHING,
+                       detail="Запрошена серверная блокировка VPN-сертификата.")
+    if saved is None:
+        return None
+    route, operation_id = saved["route"], saved["vpn"]["operation_id"]
+    try:
+        revoke = vpn_effect("revoke", route, operation_id)
+    except VPNControlRejected:
+        revoke = "not_revoked"
+    except VPNControlError:
+        revoke = "revoke_unknown"
+    if revoke != "revoked":
+        no_effect = revoke == "not_revoked"
+        outcome = {"state": NOT_STARTED if no_effect else VPN_REVOKE_UNKNOWN,
+                   "reason": "vpn_revocation_rejected" if no_effect else "vpn_revocation_unverified",
+                   "detail": "Сервер отклонил блокировку. Разрыв не запускался." if no_effect else
+                             "Блокировка сертификата не подтверждена. Разрыв не запускался."}
+        _vpn_stage(db, incident_id, record_id, event="vpn_revocation_outcome", expected="requested", expected_session="not_requested",
+                   changes={"revocation": "rejected" if no_effect else "unverified", "session": "not_requested"},
+                   state=outcome["state"], detail=outcome["detail"])
+        return outcome
+
+    blocked = _vpn_stage(db, incident_id, record_id, event="vpn_revocation_verified", expected="requested", expected_session="not_requested",
+                         changes={"revocation": "verified", "session": "not_requested"},
+                         state=VPN_BLOCKED_SESSION_UNVERIFIED,
+                         detail="На VPN-сервере подтверждён запрет сертификата. Сессия ещё не проверена.")
+    if blocked is None:
+        return None
+    dispatched = _vpn_stage(db, incident_id, record_id, event="vpn_disconnect_requested", expected="verified", expected_session="not_requested",
+                            changes={"session": "requested"}, state=VPN_BLOCKED_SESSION_UNVERIFIED,
+                            detail="Сертификат заблокирован. Запрошен разрыв только этой сессии.")
+    if dispatched is None:
+        return None
+    try:
+        session = vpn_effect("disconnect", route, operation_id)
+    except VPNControlError:
+        session = "session_unknown"
+    if session == "disconnected":
+        state, detail = VPN_SESSION_DISCONNECTED, "Запрет сертификата и разрыв конкретной VPN-сессии подтверждены."
+    elif session == "no_session":
+        state, detail = VPN_BLOCKED_NO_SESSION, "Сертификат заблокирован. Активной сессии уже не было."
+    else:
+        state, detail = VPN_BLOCKED_SESSION_UNVERIFIED, "Сертификат заблокирован, разрыв сессии не подтверждён."
+    _vpn_stage(db, incident_id, record_id, event="vpn_disconnect_outcome", expected="verified", expected_session="requested",
+               changes={"session": session}, state=state, detail=detail)
+    return {"state": state, "detail": detail, **({"reason": "vpn_disconnect_unverified"}
+                                                 if state == VPN_BLOCKED_SESSION_UNVERIFIED else {})}
+
+
 def dispatch_response(
     db: Session, incident_id: int, action: str, record_id: int, metadata: dict,
     validation: dict, playbook_fields: dict, confirmed_by: str | None = None,
 ) -> dict:
-    transport = metadata["wazuh"]
-    if action == "collect_evidence":
+    transport = metadata.get("wazuh") or {}
+    if not supports_response(action):
+        outcome = {"state": NOT_STARTED, "reason": "response_retired",
+                   "detail": "Этот способ реагирования больше не поддерживается. Команда не отправлена."}
+    elif action == VPN_ACTION:
+        if not (confirmed_by and confirmed_by == metadata.get("requested_by") and valid_vpn_route(metadata.get("route"))):
+            return {**playbook_fields, "executed": False, "action": action, "mode": "real",
+                    "state": NOT_STARTED, "reason": "vpn_route_unverified", "attempt_id": record_id,
+                    "result": "Маршрут или подтверждение VPN не проверены. Команда не отправлена."}
+        outcome = _dispatch_vpn(db, incident_id, record_id)
+        if outcome is None:
+            return {**playbook_fields, "executed": False, "action": action, "mode": "real",
+                    "state": DISPATCHING, "reason": "vpn_attempt_already_claimed", "attempt_id": record_id,
+                    "result": "Попытка уже обработана либо не соответствует записи. Повтора нет."}
+    elif action == "collect_evidence":
         # Fail closed even for historical prepared attempts. Never dispatch the
         # previous broad collector or construct a command/path from a report.
         triage = metadata.get("triage") or {}
@@ -229,9 +366,14 @@ def dispatch_response(
             outcome = _send_saved(metadata["route"], TRIAGE_COMMAND, transport["arguments"],
                                   linux_platform=metadata["route"]["recipient"]["platform"])
     else:
-        outcome = _send_saved(metadata["route"], transport["command"], transport["arguments"])
+        command, verb, _ = WAZUH_AR_COMMANDS[action]
+        if transport.get("command") != command or transport.get("arguments") != _ar_arguments(action, verb, metadata["target"]):
+            outcome = {"state": NOT_STARTED, "reason": "response_transport_changed",
+                       "detail": "Сохранённая команда не входит в актуальный сценарий. Команда не отправлена."}
+        else:
+            outcome = _send_saved(metadata["route"], command, transport["arguments"])
     result = {
-        **playbook_fields, "executed": False, "mode": "real", "state": outcome["state"],
+        **playbook_fields, "executed": outcome["state"] in VPN_VERIFIED_OUTCOMES, "mode": "real", "state": outcome["state"],
         "action": action, "target": metadata["target"], "attempt_id": record_id,
         "result": outcome["detail"],
     }
@@ -249,6 +391,8 @@ def dispatch_response(
         report = job.get("report") or {}
         result["triage_profile"] = TRIAGE_PROFILE
         result["triage_state"] = report.get("state", "failed" if outcome["state"] == NOT_STARTED else "awaiting")
+    if action == VPN_ACTION:
+        result.update(vpn_revocation=metadata["vpn"]["revocation"], vpn_session=metadata["vpn"]["session"])
     record.metadata_json = metadata
     record.result = result["result"]
     marker = (incident.manual_actions or {}).get(action) or {}
@@ -273,8 +417,8 @@ def _undo_saved(db: Session, incident_id: int, record_id: int, requested_by: str
     action, metadata = record.action_type, dict(record.metadata_json or {})
     mapping = WAZUH_AR_COMMANDS.get(action)
     if mapping is None or mapping[2] is None:
-        detail = ("Разрыв VPN-сессии необратим. Повторная команда не отправлена."
-                  if action == "terminate_vpn" else "Для этой записи откат не предусмотрен.")
+        detail = ("VPN-запрет не снимается, сессия не восстанавливается. Повторная команда не отправлена."
+                  if action == VPN_ACTION else "Для этой записи откат не предусмотрен.")
         return _undo_outcome(action, NOT_STARTED, detail, "rollback_not_supported")
 
     rollback = metadata.get("rollback") or {}

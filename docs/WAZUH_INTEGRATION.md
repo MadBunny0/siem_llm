@@ -29,7 +29,7 @@ verified live; POST даёт 405) на те же ВМ.
 |---|---|---|---|
 | `wazuh/integrator.sh` | `/wazuh-config-mount/integrations/custom-integration` | `/var/ossec/integrations/custom-integration` | скрипт интеграции (НАСТОЯЩИЙ каталог интеграций Wazuh): читает JSON-алерт и POST-ит его в наш API |
 | `wazuh/local_rules.xml` | `/wazuh-config-mount/etc/rules/local_rules.xml` | `/var/ossec/etc/rules/local_rules.xml` | правила стенда: 100100/100101 (SSH-неудачки), 100200/100201 (SQLi), 100300/100301/100302 (useradd/usermod/passwd) — первая группа = event_type |
-| `wazuh/local_decoder.xml` | `/wazuh-config-mount/etc/decoders/local_decoder.xml` | `/var/ossec/etc/decoders/local_decoder.xml` | декодеры: имя учётной записи из useradd/usermod/passwd → `dstuser` (цель реакции disable_account) |
+| `wazuh/local_decoder.xml` | `/wazuh-config-mount/etc/decoders/local_decoder.xml` | `/var/ossec/etc/decoders/local_decoder.xml` | декодеры: имя учётной записи из useradd/usermod/passwd → `dstuser` |
 | `wazuh/ar/*.sh` | `/wazuh-config-mount/active-response/bin/` | `/var/ossec/active-response/bin/` | AR-скрипты (копия менеджера; **исполняются на агентах** — на ВМ ставятся вручную, E2E_STAND шаг 5) |
 | `wazuh/ossec-integration.xml`, `wazuh/setup.sh` | `/wazuh-config/…` (вне mount-копирования) | — | фрагмент `<integration>` и идемпотентный setup |
 
@@ -87,7 +87,6 @@ systemctl enable --now wazuh-agent
 | Действие playbook | AR-команда (ossec.conf) | Скрипт на ВМ | Реальный эффект | Откат («Сбросить реакции») |
 |---|---|---|---|---|
 | `block_ip` | `block-ip` | `block-ip.sh` | `iptables INPUT/OUTPUT DROP` для IP источника | `delete` — снятие правил |
-| `disable_account` | `lock-account` | `lock-account.sh` | `passwd -l` учётной записи | `unlock` — `passwd -u` |
 | `isolate_host` | `isolate-host` | `isolate-host.sh` | изоляция узла (цепочка `SIEM_ISOLATE`, кроме loopback/established/1514-1515) | `delete` — снятие изоляции |
 | `monitor`, `collect_evidence` | — | — | пассивные отметки, без вызова Wazuh API | отметка снимается со сводки |
 
@@ -142,7 +141,7 @@ access-лога с `id=1'%20OR%20'1'='1` → правило **100200**; для u
                                                           │
 UI «▶ Выполнить» ──► POST /incidents/{id}/execute-action ──► Wazuh API :55000
                                                           │ PUT /active-response
-                 ВМ актива: block-ip.sh / lock-account.sh / isolate-host.sh
+                 ВМ актива: block-ip.sh / isolate-host.sh
                                                           │
 UI вкладка «Реакции (ВМ)» ◄── GET /api/v1/responses/state ◄┘ (откат — reset-actions)
 ```
@@ -158,3 +157,5 @@ UI вкладка «Реакции (ВМ)» ◄── GET /api/v1/responses/stat
 пользователя (2026-11-05) реализация удалена: данные теперь идут с настоящих
 wazuh-агентов на ВМ, реакции — через Wazuh active response API (см. выше и
 `analysis/DEVIATIONS.md`).
+
+`disable_account` выведен из эксплуатации: новые настройки не регистрируют и не устанавливают этот обработчик. История SIEM сохранена. Старую регистрацию и файл на ранее настроенных узлах следует убрать отдельно при обслуживании; обновление SIEM не меняет живые Wazuh-конфигурации.

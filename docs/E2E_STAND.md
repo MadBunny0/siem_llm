@@ -2,7 +2,7 @@
 
 Инструкция развёртывания полного учебного стенда: события идут с **настоящих
 wazuh-агентов** на виртуальных машинах Kali Linux, а реакции playbook
-(block_ip / disable_account / isolate_host) **по-настоящему** меняют состояние
+(block_ip / isolate_host) **по-настоящему** меняют состояние
 ВМ через Wazuh active response. Симуляций в этой версии нет: данные — только
 с ВМ, эффект каждой реакции проверяется физически.
 
@@ -113,17 +113,17 @@ scp wazuh/ar/*.sh <user>@192.168.56.102:/tmp/
 На каждой ВМ:
 
 ```bash
-sudo install -m 750 /tmp/block-ip.sh /tmp/lock-account.sh /tmp/isolate-host.sh \
+sudo install -m 750 /tmp/block-ip.sh /tmp/isolate-host.sh \
   /tmp/monitor-incident.sh /tmp/collect-evidence.sh \
   /var/ossec/active-response/bin/
-ls -l /var/ossec/active-response/bin/   # block-ip.sh lock-account.sh isolate-host.sh monitor-incident.sh collect-evidence.sh
+ls -l /var/ossec/active-response/bin/   # block-ip.sh isolate-host.sh monitor-incident.sh collect-evidence.sh
 ```
 
 (`install -m 750` задаёт исполнимость — bind-mount/vmshare на менеджере мог
 потерять exec-бит, здесь это не важно: исполняются копии на ВМ.)
 
 Физические эффекты реакций на ВМ (проверка по SSH):
-- `block_ip` / `isolate_host` / `disable_account` — iptables / passwd (см. сценарии);
+- `block_ip` / `isolate_host` — iptables (см. сценарии);
 - `monitor` — файл мониторинга `/var/ossec/siem-monitor/monitor-<id>.log`
   (10 минут снимков соединений, фоновый сборщик сам завершается);
 - `collect_evidence` — бандл доказательств `/var/ossec/evidence/
@@ -151,7 +151,7 @@ docker compose exec wazuh-manager bash /wazuh-config/setup.sh
 
 setup.sh идемпотентен: ставит exec-биты интегратору и AR-скриптам, дописывает в
 `ossec.conf` блок `<integration>` (алерты → `POST /api/v1/ingest/wazuh`) и
-объявления AR-команд `block-ip` / `isolate-host` / `lock-account`, включает
+объявления AR-команд `block-ip` / `isolate-host`, включает
 active-response, отключает cluster (standalone) и перезапускает менеджер.
 Правила (`wazuh/local_rules.xml`), декодеры (`wazuh/local_decoder.xml`) и скрипты
 приходят маунтом `/wazuh-config-mount` (образ копирует их в `/var/ossec` на старте
@@ -226,34 +226,16 @@ active-response, отключает cluster (standalone) и перезапуск
 
 ## 8а. VPN-сервер на ВМ-1 (реакция terminate_vpn, правка «ломать VPN-сессию»)
 
-Легенда: нарушитель подключён к корпоративной сети по VPN под скомпрометированной
-учёткой. Реакция **terminate_vpn** рвёт его сессию через management-интерфейс
-OpenVPN (kill по common name = учётная запись из событий инцидента).
+Новая реакция **terminate_vpn** работает только с отдельным настроенным
+профилем OpenVPN Community. Сервер сопоставляет актив с заранее внесённой
+VPN-учёткой и её единственным сертификатом. После подтверждения администратором
+проверяется серверный запрет этого сертификата и только затем разрывается
+его активная сессия. Служба и другие подключения не останавливаются.
 
-Установка (one-shot на ВМ-1, пароль оператора; `wazuh/ar/kill-vpn.sh` — на ВМ
-как остальные AR-скрипты):
-
-```bash
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y openvpn easy-rsa netcat-openbsd
-# PKI + конфиг + запуск: скрипт-установщик из history сессии 2026-11-29
-# (vpn-setup.sh): make-cadir → build-ca/server-full/client-full (remote-socop,
-# nopass) → gen-crl → gen-dh → /etc/openvpn/server/siem-vpn.conf
-# (management 127.0.0.1:7505, push route 10.174.0.0/24, disable-dco) →
-# systemctl enable --now openvpn-server@siem-vpn
-```
-
-Ключевые файлы на ВМ-1: `/etc/openvpn/server/siem-vpn.conf`, PKI в
-`/etc/openvpn/easy-rsa/pki/`, client-конфиг хоста —
-`C:\Users\bruta\siem-stand-iso\vpn\siem-vpn-remote-socop.ovpn` (генератор
-`vpn-client-gen.sh`: inline ca/cert/key/tls-auth + **`route 10.174.0.101
-255.255.255.255 net_gateway`** — без него pushed-маршрут 10.174.0.0/24
-замыкает путь к серверу в туннель и данные теряются). Гость Windows-клиента —
-OpenVPN GUI; проверка туннеля: `ping 10.8.0.1` (внутренний адрес сервера).
-
-Диагностика: `echo status | nc -w 2 127.0.0.1 7505` (CLIENT_LIST — подключённые),
-`tail /var/log/openvpn/server.log`, эффект разрыва — CLIENT_LIST пустеет сразу
-после kill (клиент переподключается сам через ping-restart: сертификат не
-отозван — полный отзыв = revoke + gen-crl, вне рамок прототипа).
+Настройка выделенного сервера, взаимного TLS и ограничения доступа:
+[VPN control](../vpn/README.md). Старый путь через Wazuh и локальный `kill` больше
+не используется. На существующей VM не включайте интеграцию, пока явно
+не настроен новый профиль; приложение по умолчанию не отправляет команды VPN.
 
 ## 9. Диагностика «алерт не дошёл» / «реакция не выполнилась»
 
@@ -263,7 +245,7 @@ OpenVPN GUI; проверка туннеля: `ping 10.8.0.1` (внутренн�
 | Алерт в менеджере? | `tail /var/ossec/logs/alerts/alerts.json` — есть ли `rule.groups[0]` семантический (`authentication_failed`, `web_attack`, `privilege_escalation`)? Если первый группа служебная (`syslog`/`sshd`) — сработало built-in правило, а не 100100/100200/100300: проверить `wazuh-logtest` |
 | Дошло ли в SIEM? | `docker compose logs api` (POST /ingest/wazuh), таблица `events` в Adminer; в ответе ingest `correlated: false` — правило корреляции не набрало порог |
 | AR-команда принята менеджером? | `docker compose exec wazuh-manager tail -n 20 /var/ossec/logs/api.log` и `alerts.json` (алерты `ossec: active response` с level 3+) |
-| Скрипт выполнился на ВМ? | на ВМ: `tail /var/ossec/logs/active-responses.log` — строки `block-ip.sh:` / `lock-account.sh:` / `isolate-host.sh:` |
-| Эффект на ВМ | `sudo iptables -L INPUT -n --line-numbers` (block-ip / isolate), `sudo passwd -S <user>` (lock-account) |
+| Скрипт выполнился на ВМ? | на ВМ: `tail /var/ossec/logs/active-responses.log` — строки `block-ip.sh:` / `isolate-host.sh:` |
+| Эффект на ВМ | `sudo iptables -L INPUT -n --line-numbers` (block-ip / isolate) |
 | Менеджер не принял реакцию (401/403)? | проверить `WAZUH_API_USER/PASSWORD` (п.7.4), `docker compose logs api` — реакции идут через `PUT /active-response?agents_list=<id>` (формат 4.7.4; `wazuh/wazuh` — read-only роль с правом AR) |
 | setup.sh после recreate | `docker compose exec wazuh-manager bash /wazuh-config/setup.sh` |

@@ -13,7 +13,10 @@ from sqlalchemy.orm import Session
 
 from app import models
 from app.db import Base, engine
-from app.init_catalog import CORRELATION_RULES, GUARDED_IMPORT_RULE, PLAYBOOKS
+from app.init_catalog import (
+    CORRELATION_RULES, GUARDED_IMPORT_RULE, PLAYBOOKS,
+    VPN_PLAYBOOK_DESCRIPTION, VPN_PLAYBOOK_STEPS, VPN_PLAYBOOK_SUCCESS,
+)
 from app.services.security import hash_password
 from app.services.validation import ALLOWED_ACTIONS
 
@@ -58,6 +61,7 @@ _FEATURE_REVISIONS: Final = (
 )
 _BOOTSTRAP = "bootstrap_v1"
 _GUARDED_IMPORT = "005_guarded_import_policy"
+_VPN_CATALOG = "006_vpn_builtin_description"
 _DEMO_CATALOG = "demo_catalog_v1"
 _DEMO_USER = "demo_analyst_v1"
 
@@ -127,6 +131,23 @@ def _bootstrap_fresh(conn: Connection, credentials: tuple[str, str]) -> None:
         session.flush()
 
 
+def _refresh_builtin_vpn_playbook(conn: Connection) -> None:
+    """Refresh only the unchanged old built-in text, not policies or history."""
+    with Session(bind=conn) as session:
+        for row in session.scalars(select(models.Playbook).where(models.Playbook.name == "terminate_vpn")):
+            if (
+                row.description == "Разрыв VPN-сессии нарушителя (OpenVPN management: kill по учётной записи)"
+                and row.allowed_actions == ["terminate_vpn"]
+                and row.steps == [{"action": "terminate_vpn", "target": "{{user}}", "tool": "openvpn-management"}]
+                and row.success_criteria == ["VPN-сессия нарушителя разорвана (management kill)",
+                                             "Трафик нарушителя через туннель прекращается"]
+            ):
+                row.description, row.steps, row.success_criteria = (
+                    VPN_PLAYBOOK_DESCRIPTION, VPN_PLAYBOOK_STEPS, VPN_PLAYBOOK_SUCCESS,
+                )
+        session.flush()
+
+
 def initialize_database(bind: Engine, env: Mapping[str, str]) -> None:
     """Apply new revisions without replaying bootstrap on an existing database."""
     with bind.begin() as conn:
@@ -167,6 +188,9 @@ def initialize_database(bind: Engine, env: Mapping[str, str]) -> None:
                 _record(conn, _GUARDED_IMPORT)
             else:
                 logger.warning("Guarded import rule not installed: correlation rule layout is incomplete.")
+        if _VPN_CATALOG not in applied:
+            _refresh_builtin_vpn_playbook(conn)
+            _record(conn, _VPN_CATALOG)
 
 
 def seed_demo(bind: Engine, env: Mapping[str, str]) -> None:

@@ -15,11 +15,19 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import ValidationPolicy
+from app.services.vpn_control import VPN_ACTION
+
+RETIRED_ACTIONS = frozenset({"disable_account"})
+
+
+def is_retired_action(value: object) -> bool:
+    return isinstance(value, str) and value.strip().casefold() in RETIRED_ACTIONS
+
 
 # Действия, требующие подтверждения администратора для критически важных активов
 # terminate_vpn (правка «ломать VPN-сессию») — разрывает доступ нарушителя,
 # disruptive как block_ip → тоже под подтверждением
-CONFIRMATION_REQUIRED_ACTIONS = {"block_ip", "disable_account", "isolate_host", "terminate_vpn"}
+CONFIRMATION_REQUIRED_ACTIONS = {"block_ip", "isolate_host", "terminate_vpn"}
 
 # Действия, допустимые без зарегистрированного playbook (не меняют инфраструктуру)
 # valid_action (правка заказчика №3) — «разрешённая активность»: LLM рекомендует
@@ -37,7 +45,7 @@ ALLOWED_ACTIONS = {
     },
     "critical": {
         "monitor", "collect_evidence", "isolate_host",
-        "block_ip", "disable_account", "terminate_vpn", "valid_action"
+        "block_ip", "terminate_vpn", "valid_action"
     },
 }
 
@@ -54,7 +62,10 @@ def load_allowed_actions(severity: str, db: Session | None = None) -> set[str]:
             )
         )
         if row and row.allowed_actions:
-            return set(row.allowed_actions)
+            actions = row.allowed_actions
+            if isinstance(actions, str):
+                actions = [actions]
+            return {a for a in actions if isinstance(a, str) and not is_retired_action(a)}
     return DEFAULT_ALLOWED_ACTIONS.get(severity.lower(), {"monitor"})
 
 
@@ -86,7 +97,7 @@ def validate_recommendation(
     allowed_actions = load_allowed_actions(severity, db)
 
     # 1. Политика уровня риска
-    if action not in allowed_actions:
+    if is_retired_action(action) or action not in allowed_actions:
         return {
             "approved": False,
             "action": "monitor",
@@ -112,16 +123,16 @@ def validate_recommendation(
     # 3. Критический актив — обязательное подтверждение администратора (p:17)
     if (
         not admin_confirmed
-        and asset_criticality == "critical"
-        and action in CONFIRMATION_REQUIRED_ACTIONS
+        and (action == VPN_ACTION or (asset_criticality == "critical" and action in CONFIRMATION_REQUIRED_ACTIONS))
     ):
         return {
             "approved": False,
             "action": action,  # действие сохраняется до подтверждения
             "requires_confirmation": True,
             "reason": (
-                "Действие отложено: критический актив требует подтверждения "
-                "администратора безопасности"
+                "Блокировка VPN-доступа всегда требует подтверждения администратора безопасности"
+                if action == VPN_ACTION else
+                "Действие отложено: критический актив требует подтверждения администратора безопасности"
             ),
         }
 

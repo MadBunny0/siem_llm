@@ -29,7 +29,7 @@ import { request } from './api.js';
 import { AssessmentEvidence, FailedAnalysis, SourceReportedCause } from './components/AssessmentEvidence.jsx';
 import { ActionPlanPreview } from './components/ActionPlanPreview.jsx';
 import { TriageArtifacts, TRIAGE_PROFILE } from './components/TriageArtifacts.jsx';
-import { actionPlanRequest, reactionStateLabel, resetOutcomeMessage } from './lib/actionPlans.js';
+import { actionPlanRequest, reactionStateLabel, reactionSucceeded, resetOutcomeMessage, vpnPlanHasVerifiedRoute } from './lib/actionPlans.js';
 import { ANALYSIS_BLOCK_LABELS, TABS, TAB_META, latestAnalysis } from './constants.js';
 
 // [legacy-cleanup] Сравнение JSON-представлений для no-op setState в поллинге:
@@ -432,9 +432,10 @@ export default function App({ user, onLogout }) {
   }
 
   async function prepareAction(action) {
-    if (!selected || !action || actionBlocked || actionRequestRef.current) return;
+    if (!selected || !PLAYBOOK_ACTIONS.includes(action) || actionBlocked || actionRequestRef.current) return;
     const incidentId = selected.id;
-    const existing = actionPlans.find(plan => plan.action === action);
+    const existing = actionPlans.find(plan => plan.action === action &&
+      (action !== 'terminate_vpn' || vpnPlanHasVerifiedRoute(plan)));
     if (existing) {
       setActionPreview({ incidentId, planId: existing.id });
       return;
@@ -487,7 +488,7 @@ export default function App({ user, onLogout }) {
       const message = previewPlan.action === 'collect_evidence' && state === 'manager_accepted'
         ? 'Команда принята менеджером. Ожидание отчёта.'
         : reactionStateLabel(state);
-      if (state === 'manager_accepted' || state === 'confirmed') {
+      if (reactionSucceeded(previewPlan.action, state)) {
         showToast(message);
       } else {
         const detail = result?.execution?.result;
@@ -846,7 +847,7 @@ export default function App({ user, onLogout }) {
                     const executionBadge = recordedAttempt
                       ? { cls: 'badge-pending', text: reactionStateLabel(responseState) }
                       : resultExecutionBadge(r);
-                    const canPrepare = !foreignOwner && !incidentClosed && analysis?.version === analysisVersion && (
+                    const canPrepare = PLAYBOOK_ACTIONS.includes(r.action) && !foreignOwner && !incidentClosed && analysis?.version === analysisVersion && (
                       resultNeedsConfirmation(r) || canRunAction(r, {
                         isAdmin,
                         username: user?.username || null,
@@ -927,7 +928,8 @@ export default function App({ user, onLogout }) {
                 <div className="playbook-actions-grid">
                   {PLAYBOOK_ACTIONS.filter(action => action !== 'collect_evidence').map(action => {
                     const mark = manualRuns[action];
-                    const hasPlan = actionPlans.some(plan => plan.action === action);
+                    const hasPlan = actionPlans.some(plan => plan.action === action &&
+                      (action !== 'terminate_vpn' || vpnPlanHasVerifiedRoute(plan)));
                     return (
                       <button
                         key={action}

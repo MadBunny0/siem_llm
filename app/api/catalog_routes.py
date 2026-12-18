@@ -12,6 +12,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db import get_db
+from app.services.playbook import is_retired_playbook
+from app.services.validation import is_retired_action
 from app.models import CorrelationRule, Playbook, User, ValidationPolicy
 from app.schemas import (
     CorrelationRuleIn,
@@ -70,13 +72,14 @@ def delete_correlation_rule(rule_id: int, db: Session = Depends(get_db), admin: 
 
 @router.get("/playbooks", response_model=list[PlaybookOut])
 def playbooks(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    return list(db.scalars(
-        select(Playbook).order_by(Playbook.priority.desc(), Playbook.id)
-    ).all())
+    rows = db.scalars(select(Playbook).order_by(Playbook.priority.desc(), Playbook.id)).all()
+    return [row for row in rows if not is_retired_playbook(row)]
 
 
 @router.post("/playbooks", response_model=PlaybookOut)
 def create_playbook(payload: PlaybookIn, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
+    if is_retired_playbook(payload):
+        raise HTTPException(status_code=422, detail="Retired playbook action")
     playbook = Playbook(**payload.model_dump())
     db.add(playbook)
     db.flush()  # id сценария для аудита
@@ -89,8 +92,10 @@ def create_playbook(payload: PlaybookIn, db: Session = Depends(get_db), admin: U
 @router.put("/playbooks/{playbook_id}", response_model=PlaybookOut)
 def update_playbook(playbook_id: int, payload: PlaybookIn, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     playbook = db.get(Playbook, playbook_id)
-    if not playbook:
+    if not playbook or is_retired_playbook(playbook):
         raise HTTPException(status_code=404, detail="Playbook not found")
+    if is_retired_playbook(payload):
+        raise HTTPException(status_code=422, detail="Retired playbook action")
     for field, value in payload.model_dump().items():
         setattr(playbook, field, value)
     audit("playbook_updated", {"playbook_id": playbook.id, "name": playbook.name}, db=db)
@@ -102,7 +107,7 @@ def update_playbook(playbook_id: int, payload: PlaybookIn, db: Session = Depends
 @router.delete("/playbooks/{playbook_id}")
 def delete_playbook(playbook_id: int, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     playbook = db.get(Playbook, playbook_id)
-    if not playbook:
+    if not playbook or is_retired_playbook(playbook):
         raise HTTPException(status_code=404, detail="Playbook not found")
     try:
         db.delete(playbook)
@@ -122,4 +127,16 @@ def delete_playbook(playbook_id: int, db: Session = Depends(get_db), admin: User
 @router.get("/validation-policy", response_model=list[ValidationPolicyOut])
 def validation_policy(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """Политика DVE: разрешённые действия по уровням риска (§3.4, p:103, stage-11)."""
-    return list(db.scalars(select(ValidationPolicy).order_by(ValidationPolicy.id)).all())
+    rows = db.scalars(select(ValidationPolicy).order_by(ValidationPolicy.id)).all()
+    result = []
+    for row in rows:
+        actions = row.allowed_actions
+        if isinstance(actions, str):
+            actions = [actions]
+        result.append(ValidationPolicyOut(
+            id=row.id, severity=row.severity,
+            allowed_actions=None if actions is None else [
+                a for a in actions if isinstance(a, str) and not is_retired_action(a)
+            ],
+        ))
+    return result

@@ -16,8 +16,8 @@
 #   2. дописывает блок <integration> (алерты → POST /api/v1/ingest/wazuh)
 #      в ossec.conf, если его там нет;
 #   3. убеждается, что active-response включён (<disabled>no</disabled>);
-#   4. дописывает <command>-объявления block-ip / isolate-host /
-#      lock-account (сами скрипты исполняются на АГЕНТАХ — их копируют
+#   4. дописывает <command>-объявления block-ip / isolate-host
+#      (сами скрипты исполняются на АГЕНТАХ — их копируют
 #      на ВМ отдельно, см. docs/E2E_STAND.md);
 #   5. перезапускает менеджер, чтобы всё подхватилось.
 # ---------------------------------------------------------------------------
@@ -51,7 +51,6 @@ echo "[setup] 1/5 exec-биты интегратора и AR-скриптов"
 CHMODED=0
 chmod +x /var/ossec/integrations/custom-integration 2>/dev/null && CHMODED=1
 for f in /var/ossec/active-response/bin/block-ip.sh \
-         /var/ossec/active-response/bin/lock-account.sh \
          /var/ossec/active-response/bin/isolate-host.sh; do
     chmod 750 "$f" 2>/dev/null || CHMODED=0
 done
@@ -129,7 +128,6 @@ add_command() {
 }
 add_command block-ip block-ip.sh
 add_command isolate-host isolate-host.sh
-add_command lock-account lock-account.sh
 
 echo "[setup] 5/5 перезапуск менеджера (10-40 с)"
 if command -v wazuh-control >/dev/null 2>&1; then

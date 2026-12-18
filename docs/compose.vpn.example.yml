@@ -1,0 +1,16 @@
+# Explicit override only for a dedicated private, provisioned OpenVPN lab.
+services:
+  api:
+    environment:
+      VPN_CONTROL_URL: "${VPN_CONTROL_URL:?Set the private HTTPS controller IP and port}"
+      VPN_CONTROL_SERVER_ID: "${VPN_CONTROL_SERVER_ID:?Set the enrolled server ID}"
+      VPN_CONTROL_CA: /run/siem-vpn-client/control-ca.crt
+      VPN_CONTROL_CLIENT_CERT: /run/siem-vpn-client/control-client.crt
+      VPN_CONTROL_CLIENT_KEY: /run/siem-vpn-client/control-client.key
+    volumes:
+      - type: bind
+        source: "${SIEM_VPN_CONTROL_CLIENT_DIR:?Select only the dedicated client credential directory}"
+        target: /run/siem-vpn-client
+        read_only: true
+        bind:
+          create_host_path: false

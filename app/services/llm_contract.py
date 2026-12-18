@@ -32,7 +32,7 @@ _CATEGORIES = {
     "malware", "data_exfiltration", "monitor",
 }
 _PASSIVE = {"monitor", "collect_evidence"}
-_DISRUPTIVE = {"isolate_host", "block_ip", "disable_account"}
+_DISRUPTIVE = {"isolate_host", "block_ip"}
 _ACTIONS = _PASSIVE | _DISRUPTIVE | {"valid_action"}
 _MODERN_KEYS = frozenset(LIST_KEYS) | {
     "verdict", "summary", "recommended_action", "category", "confidence_percent",

@@ -162,6 +162,15 @@ CORRELATION_RULES = [
     },
 ]
 
+VPN_PLAYBOOK_DESCRIPTION = "Блокировка VPN-сертификата на сервере и точечный разрыв сессии"
+VPN_PLAYBOOK_STEPS = [
+    {"action": "terminate_vpn", "target": "Подтверждённый сертификат актива", "tool": "OpenVPN Community"},
+]
+VPN_PLAYBOOK_SUCCESS = [
+    "Сервер подтвердил запрет входа с указанным сертификатом",
+    "Одна подтверждённая сессия разорвана либо активная сессия отсутствует",
+]
+
 PLAYBOOKS = [
     {
         "name": "block_ip",
@@ -180,33 +189,12 @@ PLAYBOOKS = [
         "is_active": True,
     },
     {
-        "name": "disable_account",
-        "description": "Временная блокировка учётной записи при признаках компрометации",
-        "trigger_conditions": {"attack_type": ["credential_attack"]},
-        "allowed_actions": ["disable_account"],
-        "steps": [
-            {"action": "disable_account", "target": "{{user}}", "tool": "idm"}
-        ],
-        "success_criteria": [
-            "Учётная запись заблокирована в подсистеме управления пользователями",
-            "Попытки входа под учётной записью отклоняются",
-        ],
-        "priority": 2,
-        "is_active": True,
-    },
-    {
-        # правка заказчика (2026-11-29): «отключение учётки — ломать VPN-сессию»
         "name": "terminate_vpn",
-        "description": "Разрыв VPN-сессии нарушителя (OpenVPN management: kill по учётной записи)",
+        "description": VPN_PLAYBOOK_DESCRIPTION,
         "trigger_conditions": {"attack_type": ["credential_attack", "brute_force"]},
         "allowed_actions": ["terminate_vpn"],
-        "steps": [
-            {"action": "terminate_vpn", "target": "{{user}}", "tool": "openvpn-management"}
-        ],
-        "success_criteria": [
-            "VPN-сессия нарушителя разорвана (management kill)",
-            "Трафик нарушителя через туннель прекращается",
-        ],
+        "steps": VPN_PLAYBOOK_STEPS,
+        "success_criteria": VPN_PLAYBOOK_SUCCESS,
         "priority": 2,
         "is_active": True,
     },

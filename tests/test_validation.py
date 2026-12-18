@@ -1,6 +1,6 @@
 import pytest
 
-from app.services.validation import validate_recommendation, ALLOWED_ACTIONS
+from app.services.validation import validate_recommendation, ALLOWED_ACTIONS, load_allowed_actions
 
 
 def test_allowed_actions_low():
@@ -32,8 +32,25 @@ def test_allowed_actions_disable_account_low():
 
 def test_allowed_actions_disable_account_critical():
     recommendation = {"recommended_action": "disable_account"}
-    result = validate_recommendation("critical", recommendation)
-    assert result["approved"] is True
+    result = validate_recommendation("critical", recommendation, admin_confirmed=True)
+    assert result["approved"] is False
+    assert "policy" in result["reason"]
+
+
+def test_retired_action_not_restored_by_stored_policy():
+    class OldPolicy:
+        allowed_actions = ["disable_account", "block_ip"]
+
+    class LegacySession:
+        def scalar(self, query):
+            return OldPolicy()
+
+    db = LegacySession()
+    assert load_allowed_actions("critical", db) == {"block_ip"}
+    assert not validate_recommendation(
+        "critical", {"recommended_action": "disable_account"},
+        playbook_found=True, admin_confirmed=True, db=db,
+    )["approved"]
 
 
 def test_default_action():
@@ -99,7 +116,7 @@ def test_valid_action_no_confirmation_on_critical_asset():
 
 def test_terminate_vpn_policy_and_confirmation():
     """terminate_vpn (правка «ломать VPN-сессию»): disruptive-действие —
-    разрешено на high/critical, ожидает подтверждения на критическом активе,
+    разрешено на high/critical, всегда требует администратора,
     заменено на monitor на low."""
     # критический актив без подтверждения: отложено (approved=False + флаг)
     pending = validate_recommendation(
@@ -125,7 +142,7 @@ def test_terminate_vpn_policy_and_confirmation():
     high = validate_recommendation(
         "high", {"recommended_action": "terminate_vpn"}, playbook_found=True
     )
-    assert high["approved"] is True
+    assert high["approved"] is False and high["requires_confirmation"] is True
 
     low = validate_recommendation(
         "low", {"recommended_action": "terminate_vpn"}, playbook_found=True

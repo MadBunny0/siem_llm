@@ -38,15 +38,17 @@ const mockRequest = vi.fn(async (path) => {
 });
 
 import ResponsesView from './ResponsesView.jsx';
-import { RESPONSE_ACTION_RU } from '../lib/helpers.js';
+import { PLAYBOOK_ACTIONS, RESPONSE_ACTION_RU } from '../lib/helpers.js';
 
 afterEach(cleanup);
 
 describe('ResponsesView — константы (контракт с бэкендом и карточкой инцидента)', () => {
   it('подписи RESPONSE_ACTION_RU покрывают все действия playbook', () => {
-    for (const action of ['block_ip', 'disable_account', 'isolate_host', 'monitor', 'collect_evidence']) {
+    for (const action of PLAYBOOK_ACTIONS) {
       expect(RESPONSE_ACTION_RU[action]).toBeTruthy();
     }
+    expect(PLAYBOOK_ACTIONS).not.toContain('disable_account');
+    expect(RESPONSE_ACTION_RU.disable_account).toBeTruthy();
   });
 });
 

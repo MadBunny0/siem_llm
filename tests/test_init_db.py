@@ -240,3 +240,24 @@ def test_guarded_import_additive_revision_preserves_existing_rule(bind, admin_en
             models.CorrelationRule.name == "guarded_import_outcomes")))
         assert len(rules) == 1
         assert (rules[0].is_active, rules[0].priority) == ((False, 27) if existing else (True, 9))
+
+
+def test_vpn_catalog_revision_updates_only_the_exact_old_builtin(bind, admin_env):
+    init_db.initialize_database(bind, admin_env)
+    with Session(bind) as session, session.begin():
+        base = session.scalar(select(models.Playbook).where(models.Playbook.name == "terminate_vpn"))
+        base.description = "Разрыв VPN-сессии нарушителя (OpenVPN management: kill по учётной записи)"
+        base.steps = [{"action": "terminate_vpn", "target": "{{user}}", "tool": "openvpn-management"}]
+        base.success_criteria = ["VPN-сессия нарушителя разорвана (management kill)",
+                                 "Трафик нарушителя через туннель прекращается"]
+        base.priority = 91
+        session.add(models.Playbook(name="custom_vpn", description="Keep this description",
+                                    trigger_conditions={}, allowed_actions=["terminate_vpn"], steps=[]))
+    with bind.begin() as conn:
+        conn.execute(init_db._HISTORY.delete().where(init_db._HISTORY.c.revision == init_db._VPN_CATALOG))
+    init_db.initialize_database(bind, {})
+    init_db.initialize_database(bind, {})
+    with Session(bind) as session:
+        rows = {r.name:r for r in session.scalars(select(models.Playbook))}
+        assert rows["terminate_vpn"].steps == init_db.VPN_PLAYBOOK_STEPS and rows["terminate_vpn"].priority == 91
+        assert rows["custom_vpn"].description == "Keep this description"
