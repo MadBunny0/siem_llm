@@ -458,7 +458,12 @@ def test_playbook_description_in_manual_preview_only(client, db_session, engine,
     resp = client.post(f"{API}/incidents/1/analyze", headers=auth_header(admin_token))
     assert resp.status_code == 200 and resp.json()["analysis"]["scheduled"] is True
     detail = client.get(f"{API}/incidents/1", headers=auth_header(admin_token)).json()
-    assert detail["analyses"][0]["response_raw"]["results"] == []
+    # разбор только проверяет рекомендацию модели (DVE): сценария block_ip нет, поэтому
+    # действие заблокировано; ничего не исполнено и описание сценария не подставлено
+    results = detail["analyses"][0]["response_raw"]["results"]
+    assert [result["action"] for result in results] == ["block_ip"]
+    assert all(result["execution"]["executed"] is False for result in results)
+    assert results[0]["execution"]["playbook_description"] is None
     assert detail["action_plans"] == []
 
     # The operator explicitly chooses a permitted passive action independently of the model.

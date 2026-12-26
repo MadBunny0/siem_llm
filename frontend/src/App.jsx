@@ -755,12 +755,23 @@ export default function App({ user, onLogout }) {
                       {analysis?.fromHistory && (
                         <span className="initiated-badge history" title="Показан результат последнего анализа; запусти анализ заново для свежего">из истории</span>
                       )}
-                      {analysis.model && <span title="Модель этого анализа">{analysis.model}</span>}
-                      <span>{evidenceAssessment ? 'Справочная оценка' : 'Вывод модели'}</span>
                     </span>
                   </div>
                   {evidenceAssessment ? (
+                    <>
+                    {/* Консультативный вердикт модели — тем же бейджем, что и в обычном анализе */}
+                    {structured.verdict && (
+                      <div className="verdict-row">
+                        <span
+                          className={`badge ${verdictBadge(structured.verdict).cls}`}
+                          title={verdictBadge(structured.verdict).title}
+                        >
+                          {verdictBadge(structured.verdict).text}
+                        </span>
+                      </div>
+                    )}
                     <AssessmentEvidence assessment={assessment} decision={reviewDecision?.detail} showSource={analysisJob?.state !== 'failed'} />
+                    </>
                   ) : (<>
                   {/* [18] Строка вердикта LLM; у старых анализов вердикта нет — бейдж не показываем */}
                   <div className="verdict-row">

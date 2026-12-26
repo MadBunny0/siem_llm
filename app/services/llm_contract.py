@@ -55,6 +55,7 @@ REVIEW_FOCI = {
 }
 _MAX_SELECTED_EVIDENCE = 3
 EVIDENCE_MESSAGE_CHARS = 320
+_MAX_VERDICT_REASON_CHARS = 400
 _CAUSAL_CUE = re.compile(
     r"(?:\bиз[-‐‑–]за\b|\bпотому\s+что\b|\bпоскольку\b|\bпричина\s*:|\bbecause\b|\bdue\s+to\b|\breason\s*:)",
     re.IGNORECASE,
@@ -168,9 +169,11 @@ def parse_evidence_selection(
     except (ValueError, TypeError, RecursionError):
         _invalid()
     keys = {"review_focus", "evidence_event_ids", "reported_cause"}
+    optional = set()
     if offered_facts is not None:
         keys |= {"verdict", "fact_refs"}
-    if not isinstance(result, dict) or result.keys() != keys:
+        optional = {"verdict_reason"}  # короткое обоснование вердикта; может отсутствовать
+    if not isinstance(result, dict) or not keys <= result.keys() <= keys | optional:
         _invalid()
     focus, chosen, cause = (result[key] for key in ("review_focus", "evidence_event_ids", "reported_cause"))
     if not isinstance(focus, str) or focus not in REVIEW_FOCI:
@@ -214,6 +217,12 @@ def parse_evidence_selection(
                 _invalid()
             seen.add(event_id)
         output.update(verdict=verdict, fact_refs=refs)
+        reason = result.get("verdict_reason")
+        if reason is not None:
+            # Только текст ограниченной длины: ни команд, ни структур от модели.
+            if not _is_text(reason) or len(reason) > _MAX_VERDICT_REASON_CHARS:
+                _invalid()
+            output["verdict_reason"] = reason.strip()
     return output
 
 
@@ -367,5 +376,79 @@ def parse_model_output(content: str) -> dict:
         "confidence": confidence,
         "explanation": explanation,
         "recommended_action": _validated_action(raw_action, verdict),
+        **lists,
+    }
+
+
+# Полный разбор medium / high / critical — нормализация ответа прежних версий (§3.3.4).
+# Схема не строгая: отсутствующие списки → [], нераспознанный вердикт → Pending,
+# достоверность приводится к доле 0..1. Перечень действий разбор не отбрасывает:
+# каждый код проверяет DVE (§3.4), исполнение — только оператором.
+_FULL_VERDICTS = {
+    "true positive": "True Positive", "tp": "True Positive",
+    "false positive": "False Positive", "fp": "False Positive",
+    "pending": "Pending",
+}
+
+
+_LONE_SURROGATES = re.compile(r"[\ud800-\udfff]")
+
+
+def _safe_text(value: object) -> str:
+    # NUL и одиночные суррогаты PostgreSQL JSONB не принимает
+    return _LONE_SURROGATES.sub("\ufffd", str(value).replace("\x00", ""))
+
+
+def _full_confidence(result: dict) -> float | None:
+    """confidence_percent — проценты, устаревший confidence — доля; вне шкалы обрезается."""
+    percent = result.get("confidence_percent")
+    if isinstance(percent, (int, float)) and not isinstance(percent, bool):
+        return round(min(max(float(percent), 0.0), 100.0) / 100.0, 2)
+    old = result.get("confidence")
+    if isinstance(old, (int, float)) and not isinstance(old, bool):
+        value = float(old)
+        if value > 1.0:
+            value /= 100.0
+        return round(min(max(value, 0.0), 1.0), 2)
+    return None
+
+
+def _full_list(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [item for item in (_safe_text(element) for element in raw) if item.strip()]
+
+
+def parse_full_analysis(content: str) -> dict:
+    """Read one complete JSON object of the full analysis and normalize it for the card."""
+    try:
+        result = json.loads(
+            content, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant,
+        )
+    except (ValueError, TypeError, RecursionError):
+        raise LLMResponseValidationError(_ERROR) from None
+    if not isinstance(result, dict):
+        _invalid()
+
+    verdict = _FULL_VERDICTS.get(str(result.get("verdict") or "").strip().casefold(), "Pending")
+    summary = _safe_text(result["summary"]) if isinstance(result.get("summary"), str) else ""
+    # старый формат: описанием служит description, если summary нет
+    description = result.get("description")
+    description = summary or (_safe_text(description) if isinstance(description, str) else "")
+    category = result.get("category")
+    category = _safe_text(category).strip() or None if isinstance(category, str) else None
+    explanation = result.get("explanation")
+    explanation = _safe_text(explanation) if isinstance(explanation, str) else ""
+    action = result.get("recommended_action")
+    lists = {key: _full_list(result.get(key)) for key in LIST_KEYS}
+    return {
+        "verdict": verdict,
+        "summary": summary,
+        "description": description,
+        "attack_type": category,
+        "confidence": _full_confidence(result),
+        "explanation": explanation or (f"Вердикт: {verdict}. {summary}".strip() if summary else ""),
+        # перечень не валидируется — недопустимые коды подменяет DVE (§3.4)
+        "recommended_action": _safe_text(action).strip() or "monitor" if isinstance(action, str) else "monitor",
         **lists,
     }

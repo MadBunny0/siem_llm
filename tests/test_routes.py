@@ -265,9 +265,9 @@ def test_analyze_incident_success(client, db_session, engine, monkeypatch):
     assert len(analyses) == 1
     raw = analyses[0].response_raw
     assert raw["initiated_by"] == "manual"
-    assert raw["assessment"]["source"] == "unverified_provider_v1"
-    assert raw["recommendation"]["verdict"] == "Pending"
-    assert raw["recommendation"]["recommended_action"] is None
+    # high разбирается полным анализом: рекомендация модели сохранена как есть
+    assert "assessment" not in raw
+    assert raw["recommendation"]["recommended_action"] == "monitor"
 
     # инцидент закреплён за вызвавшим пользователем и в работе;
     # stage-17: high (не из AUTO_CLOSE_LEVELS) — playbook НЕ исполняется
@@ -275,7 +275,8 @@ def test_analyze_incident_success(client, db_session, engine, monkeypatch):
     incident = db_session.get(Incident, incident_id)
     assert incident.analyst_id == 1  # фейковый админ из фикстуры client
     assert incident.status == "in_progress"
-    assert raw["results"] == []
+    assert raw["results"][0]["execution"]["mode"] == "manual_run"
+    assert raw["results"][0]["execution"]["executed"] is False
 
     # результаты анализа доступны в общей статистике качества LLM-модуля
     analyses_api = client.get(f"{API}/analyses").json()
@@ -290,7 +291,7 @@ def test_analyze_incident_success(client, db_session, engine, monkeypatch):
         and a["details"]["by"] == "tester"
         for a in logs
     )
-    assert not any(
+    assert any(
         a["event_type"] == "action_awaiting_manual_run"
         and a["incident_id"] == incident_id
         and a["details"]["mode"] == "manual_run"
@@ -396,7 +397,9 @@ def test_legacy_collection_is_not_dispatched_without_an_approved_triage_profile(
     assert_scheduled_analysis(resp.json())
 
     raw = db_session.query(Analysis).filter_by(incident_id=incident_id).one().response_raw
-    assert raw["results"] == []
+    # Анализ только рекомендует; запуск сбора — отдельное решение оператора (ниже).
+    assert [result["action"] for result in raw["results"]] == ["collect_evidence"]
+    assert all(result["execution"]["executed"] is False for result in raw["results"])
 
     assert client.post(
         f"{API}/playbooks",
@@ -493,7 +496,9 @@ def test_confirm_action_after_saved_analysis(client, db_session, engine, monkeyp
     assert resp.status_code == 200
     assert_scheduled_analysis(resp.json())
     raw = db_session.query(Analysis).filter_by(incident_id=incident_id).one().response_raw
-    assert raw["results"] == []
+    assert raw["results"][0]["action"] == "block_ip"
+    assert raw["results"][0]["execution"]["mode"] == "pending_confirmation"
+    assert raw["results"][0]["execution"]["executed"] is False
 
     prepared = prepare_response(client, incident_id, "block_ip")
     assert prepared.status_code == 200
@@ -664,8 +669,14 @@ def test_analyze_multiple_actions(client, db_session, engine, monkeypatch):
 
     # TestClient выполнил фоновую задачу после ответа — проверяем БД
     raw = db_session.query(Analysis).filter_by(incident_id=incident_id).one().response_raw
-    assert raw["results"] == []
-    assert raw["recommendation"]["recommended_action"] is None
+    results = raw["results"]
+    assert len(results) == 2
+    assert [r["action"] for r in results] == ["monitor", "collect_evidence"]
+    assert all(r["validation"]["approved"] for r in results)
+    # перечень сохранён целиком (§3.4, p:15), а не первое действие
+    assert raw["recommendation"]["recommended_action"] == "monitor, collect_evidence"
+    analyses = client.get(f"{API}/analyses").json()
+    assert any(a["recommended_action"] == "monitor, collect_evidence" for a in analyses)
 
 
 def test_planned_mode_default_low(client, db_session, monkeypatch):
@@ -1782,8 +1793,11 @@ def test_analysis_context_includes_source_zones(client, db_session, engine, monk
     # valid_action проходит DVE пассивно: одобрен, без исполнения
     analyses = db_session.query(Analysis).filter_by(incident_id=incident_id).all()
     assert len(analyses) == 1
-    assert analyses[0].response_raw["results"] == []
-    assert analyses[0].response_raw["recommendation"]["recommended_action"] is None
+    first_result = analyses[0].response_raw["results"][0]
+    assert first_result["action"] == "valid_action"
+    assert first_result["validation"]["approved"] is True
+    assert first_result["validation"]["action"] == "valid_action"
+    assert first_result["execution"]["executed"] is False
 
 
 def test_low_incident_recon_rule(client, db_session):

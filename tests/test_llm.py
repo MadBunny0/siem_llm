@@ -186,17 +186,41 @@ def test_analyze_incident_verdict_normalization(monkeypatch, raw, canonical):
     assert run_analyze(monkeypatch, legacy_result(verdict=raw))["verdict"] == canonical
 
 
-@pytest.mark.parametrize("value", [
-    modern_result(verdict="unknown"), modern_result(verdict="tp"), {"verdict": "Pending"},
-    modern_result(confidence_percent=150), modern_result(confidence_percent=-1),
-    {"category": "monitor", "confidence": 0.7}, {"category": "monitor"}, {},
+@pytest.mark.parametrize(("value", "verdict", "confidence"), [
+    (modern_result(verdict="unknown"), "Pending", 0.85),
+    (modern_result(verdict="tp"), "True Positive", 0.85),
+    ({"verdict": "Pending"}, "Pending", None),
+    (modern_result(confidence_percent=150), "Pending", 1.0),
+    (modern_result(confidence_percent=-1), "Pending", 0.0),
+    ({"category": "monitor", "confidence": 0.7}, "Pending", 0.7),
+    ({"category": "monitor"}, "Pending", None),
+    ({}, "Pending", None),
 ])
-def test_analyze_incident_rejects_bad_verdict_and_confidence(monkeypatch, value):
-    """Нет подстановки вердикта, clamp или смешивания двух форматов."""
-    from app.services.llm import LLMResponseValidationError
+def test_analyze_incident_normalizes_verdict_and_confidence(monkeypatch, value, verdict, confidence):
+    """Полный разбор прежних версий: нераспознанный вердикт → Pending, достоверность
+    приводится к шкале 0..1, отсутствующие поля заполняются. Разбор не отбрасывается."""
+    result = run_analyze(monkeypatch, value)
 
-    with pytest.raises(LLMResponseValidationError):
-        run_analyze(monkeypatch, value)
+    assert set(result) == NORMALIZED_KEYS
+    assert result["verdict"] == verdict
+    assert result["confidence"] == confidence
+    assert result["recommended_action"] == "monitor"
+    assert result["command_explanation"] == []
+
+
+@pytest.mark.parametrize("content", [
+    "", "{", "[]", "null", '{"verdict":"Pending","verdict":"True Positive"}',
+])
+def test_analyze_incident_rejects_broken_json(monkeypatch, content):
+    """Оборванный или неоднозначный JSON — единственное, что разбор не восстанавливает."""
+    from app.services import llm
+
+    monkeypatch.setattr(settings, "llm_provider", "openai")
+    body = {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
+    monkeypatch.setattr(llm.httpx, "AsyncClient", make_fake_client(body))
+
+    with pytest.raises(llm.LLMResponseValidationError):
+        asyncio.run(llm.analyze_incident({"id": 1, "title": "тест"}))
 
 
 def test_analyze_incident_legacy_format(monkeypatch):
@@ -225,10 +249,9 @@ def test_analyze_incident_legacy_format(monkeypatch):
     assert result["command_explanation"] == []  # списковые поля нового формата пусты
 
 
-def test_analyze_incident_legacy_disruptive_action_without_verdict_is_rejected(monkeypatch):
-    """Двусмысленный старый ответ не передаёт ограничительное действие."""
-    from app.services.llm import LLMResponseValidationError
-
+def test_analyze_incident_legacy_disruptive_action_without_verdict_goes_to_dve(monkeypatch):
+    """Старый ответ с ограничительным действием без вердикта не отбрасывается:
+    вердикт Pending, действие передаётся DVE, запуск — только оператором."""
     llm_result = {
         "description": "Обнаружено вредоносное ПО",
         "category": "malware",
@@ -237,8 +260,10 @@ def test_analyze_incident_legacy_disruptive_action_without_verdict_is_rejected(m
         "recommended_action": "isolate_host",
     }
 
-    with pytest.raises(LLMResponseValidationError):
-        run_analyze(monkeypatch, llm_result)
+    result = run_analyze(monkeypatch, llm_result)
+
+    assert result["verdict"] == "Pending"
+    assert result["recommended_action"] == "isolate_host"
 
 
 def test_analyze_incident_request_format(monkeypatch):

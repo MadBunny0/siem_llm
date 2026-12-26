@@ -50,7 +50,8 @@ def _alert(phase, label, minute, *, batch="example-batch", pipeline="example-imp
     }
 
 
-def _provider(monkeypatch, engine, verdict="true_positive", *, variant=None, during=None):
+def _provider(monkeypatch, engine, verdict="true_positive", *, variant=None, during=None, full=False):
+    """full=True — инцидент не low: модель отвечает полным разбором прежних версий."""
     _wire(monkeypatch, engine, llm.analyze_incident)
     monkeypatch.setattr(settings, "llm_provider", "openai")
     monkeypatch.setattr(settings, "ollama_model", "glm-4.6")
@@ -63,6 +64,26 @@ def _provider(monkeypatch, engine, verdict="true_positive", *, variant=None, dur
         assert request.url == httpx.URL("https://api.z.ai/api/paas/v4/chat/completions")
         assert request.headers["authorization"] == "Bearer synthetic-test-only-no-real-key"
         wire = json.loads(request.content)
+        if full:
+            # полный системный промпт и весь контекст инцидента, без выборки доказательств
+            assert wire["messages"][0]["content"] == llm.SYSTEM_PROMPT
+            assert json.loads(wire["messages"][1]["content"].split("\n", 1)[1])["severity"] == "high"
+            payload = {
+                "verdict": "True Positive", "summary": "Synthetic observation.",
+                "command_explanation": ["Synthetic outcome; no inferred facts."],
+                "suspicious_fragments": [], "possible_legitimate_indicators": [],
+                "affected_entities": [], "missing_data": [], "process_tree": [],
+                "recommendations": [], "recommended_action": "monitor",
+                "category": "monitor", "confidence_percent": 50,
+            }
+            if during is not None:
+                during()
+            return httpx.Response(200, json={
+                "model": "glm-4.6",
+                "choices": [{"finish_reason": "stop", "message": {
+                    "role": "assistant", "content": json.dumps(payload),
+                }}],
+            })
         packet = json.loads(wire["messages"][1]["content"].split("\n", 1)[1])
         offered = packet["events"]
         calls.append(offered)
@@ -240,7 +261,7 @@ def test_guarded_import_never_promotes_an_already_higher_incident(
     client, db_session, engine, monkeypatch, wazuh_mock,
 ):
     _seed(db_session, criticality="high")
-    _provider(monkeypatch, engine)
+    _provider(monkeypatch, engine, full=True)
     _post(client, _alert(VALIDATION, "denied", 0))
     receipt = _post(client, _alert(PERSISTENCE, "committed", 1))
     assert receipt["severity"] == "high"
@@ -252,6 +273,11 @@ def test_guarded_import_never_promotes_an_already_higher_incident(
     assert detail["severity"] == "high" and detail["risk_score"] == receipt["risk_score"]
     assert detail["status"] != "closed"
     assert not _escalations(client, receipt["incident_id"])
+    # не low — полный разбор с проверкой DVE, без автоповышения и решения системы
+    raw = detail["analyses"][0]["response_raw"]
+    assert "assessment" not in raw and "auto_decision" not in raw
+    assert raw["recommendation"]["verdict"] == "True Positive"
+    assert raw["results"][0]["execution"]["mode"] == "manual_run"
     _assert_no_effects(db_session, wazuh_mock, detail)
 
 

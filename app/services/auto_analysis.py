@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import Analysis, CorrelationRule, Incident
+from app.api.common import _not_executed, _validate_with_playbook
 from app.services.audit import audit
 from app.services.llm import LLMResponseValidationError, analyze_incident, render_full_prompt
 from app.services.import_policy import check_model_verdict, model_facts
@@ -42,8 +43,80 @@ def auto_close_levels() -> set[str]:
 def _independent_review() -> dict:
     return {
         "state": "kept_open", "reason": "independent_authorization_missing", "verdict": "Pending",
-        "detail": "Независимого подтверждения нет. Инцидент оставлен открытым для проверки оператора.",
+        "detail": "Независимого подтверждения для автоматического решения нет. "
+                  "Инцидент оставлен открытым: решение принимает оператор.",
     }
+
+
+def _save_full_analysis(
+    db: Session, incident: Incident, recommendation: dict, prompt_text: str,
+    initiated_by: str, job_id: int | None,
+) -> dict:
+    """Полный разбор medium / high / critical — как в прежних версиях (§3.3.4, §3.4).
+
+    Модель даёт вердикт, разбор и рекомендации; DVE проверяет каждую рекомендацию
+    (политика уровня, playbook, критичность актива). Анализ только рекомендует:
+    запуск любого действия — оператором, автоматических решений здесь нет.
+    """
+    if "recommended_action" in recommendation and "action" not in recommendation:
+        recommendation["action"] = recommendation["recommended_action"]
+    if "explanation" in recommendation and "reason" not in recommendation:
+        recommendation["reason"] = recommendation["explanation"]
+    action_list = [part.strip() for part in str(recommendation.get("recommended_action") or "monitor").split(",")
+                   if part.strip()] or ["monitor"]
+    recommendation["recommended_action"] = ", ".join(action_list)
+    recommendation["action"] = action_list[0]
+
+    results: list[dict] = []
+    for action in action_list:
+        playbook, validation = _validate_with_playbook(db, incident, action)
+        if validation.get("requires_confirmation"):
+            # Отложено до подтверждения администратора (POST /confirm-action).
+            mode = "pending_confirmation"
+        elif not validation["approved"]:
+            # DVE заблокировал: оператор видит блокировку и причину, ничего не исполняется.
+            mode = "blocked"
+        else:
+            # Ручной режим: одобренное DVE действие запускает оператор кнопкой.
+            mode = "manual_run"
+        # Для заблокированного показываем исходное действие: оператор видит, что именно отклонено.
+        execution = _not_executed(mode, action if mode == "blocked" else validation["action"],
+                                  validation["reason"], playbook)
+        audit("validation_result", validation, db=db, incident_id=incident.id)
+        audit("playbook_selected", {"playbook": playbook.name if playbook else None, "action": action},
+              db=db, incident_id=incident.id)
+        audit("action_awaiting_manual_run" if mode == "manual_run" else "action_executed",
+              execution, db=db, incident_id=incident.id)
+        results.append({"action": action, "validation": validation, "execution": execution})
+
+    analysis = Analysis(
+        incident_id=incident.id,
+        model=settings.ollama_model,
+        prompt=prompt_text,
+        description=recommendation.get("description") or incident.description,
+        attack_type=recommendation.get("attack_type"),
+        confidence=recommendation.get("confidence"),
+        explanation=recommendation.get("explanation") or recommendation.get("reason"),
+        # полный перечень действий сохраняется целиком (§3.4)
+        recommended_action=recommendation.get("recommended_action"),
+        response_raw={
+            "recommendation": recommendation, "results": results, "initiated_by": initiated_by,
+            # совместимость с прежним форматом: первый результат
+            "validation": results[0]["validation"], "execution": results[0]["execution"],
+        },
+    )
+    analysis.updated_at = datetime.now(timezone.utc)
+    db.add(analysis)
+    incident.attack_type = recommendation.get("attack_type") or incident.attack_type
+    incident.status = "in_progress"
+    incident.updated_at = datetime.now(timezone.utc)
+    audit("incident_analyzed", {"initiated_by": initiated_by, "job_id": job_id,
+                                "analysis_source": "full_analysis", "verdict": recommendation.get("verdict")},
+          db=db, incident_id=incident.id)
+    db.flush()
+    return {"incident_id": incident.id, "analysis_id": analysis.id,
+            "recommendation": recommendation, "results": results,
+            "validation": results[0]["validation"], "execution": results[0]["execution"]}
 
 
 # Ограничение объёма ECS-контекста: маленькой локальной модели (qwen2.5:3b)
@@ -242,6 +315,12 @@ async def _run_incident_analysis(
               db=db, incident_id=incident_id)
         return {"incident_id": incident_id, "skipped": "incident_status_changed"}
 
+    if incident.severity != "low":
+        # Механизм автоанализа с автоповышением — только для low. Остальные уровни
+        # получают полный разбор: вердикт, разбор команд, рекомендации и проверка DVE.
+        recommendation.pop("assessment", None)
+        return _save_full_analysis(db, incident, recommendation, prompt_text, initiated_by, job_id)
+
     assessment = recommendation.pop("assessment", None)
     if assessment is None:
         # External provider output is explicitly advisory, not operational authority.
@@ -269,7 +348,10 @@ async def _run_incident_analysis(
             }
             incident.severity = "medium"
             decision = promotion
-    recommendation.update({"verdict": decision["verdict"], "recommended_action": None, "action": None})
+    # Проверенный вердикт GLM остаётся консультативной рекомендацией аналитику;
+    # auto_decision ниже — независимое решение системы, оно от вердикта модели не зависит.
+    advisory = recommendation.get("verdict") if assessment["source"] == ZAI_EVIDENCE_SOURCE else None
+    recommendation.update({"verdict": advisory or decision["verdict"], "recommended_action": None, "action": None})
 
     analysis = Analysis(
         incident_id=incident.id,

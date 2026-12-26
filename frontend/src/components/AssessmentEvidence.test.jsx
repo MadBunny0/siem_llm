@@ -25,5 +25,5 @@ it('shows the verified GLM selection without duplicating or independently confir
   expect(screen.getByRole('region', {name:'Свидетельства SIEM'})).toBeVisible();
   expect(screen.getByText('Модель выделила ту же причину.')).toBeVisible();
   expect(screen.getAllByText(cause.quote, {exact:true})).toHaveLength(1);
-  expect(screen.queryByLabelText('Справочная оценка провайдера')).toBeNull();
+  expect(screen.queryByLabelText('Непроверенная оценка провайдера')).toBeNull();
 });

@@ -7,7 +7,7 @@ import pytest
 
 from app.services import llm
 from app.services.llm import LLMResponseValidationError
-from app.services.llm_contract import extract_provider_content, parse_model_output
+from app.services.llm_contract import extract_provider_content, parse_full_analysis, parse_model_output
 
 
 def modern(**changes):
@@ -176,7 +176,10 @@ def test_provider_envelopes_reject_missing_invalid_or_truncated_content(openai, 
 @pytest.mark.parametrize("invalid", [False, True])
 def test_chat_requests_preserve_transport_and_validate_both_provider_shapes(monkeypatch, provider, invalid):
     calls = []
-    content = json.dumps(modern(**({"verdict": "Pending", "recommended_action": "valid_action"} if invalid else {})))
+    content = json.dumps(modern())
+    if invalid:
+        # оборванный JSON — единственное, что полный разбор не восстанавливает
+        content = content[:-1]
 
     class FakeResponse:
         def raise_for_status(self):
@@ -226,3 +229,57 @@ def test_chat_requests_preserve_transport_and_validate_both_provider_shapes(monk
     assert args["json"]["max_tokens"] == llm.settings.ollama_num_predict
     assert args["json"]["temperature"] == llm.settings.ollama_temperature
     assert "format" not in args["json"]
+
+
+def test_full_analysis_keeps_the_answer_for_dve_to_check():
+    """Полный разбор прежних версий: «Pending + block_ip» не отбрасывает весь ответ —
+    каждое действие проверяет DVE, исполнение остаётся за оператором."""
+    result = parse_full_analysis(json.dumps(modern(
+        verdict="Pending", recommended_action="monitor, collect_evidence, block_ip",
+        command_explanation=["Событие 1: `Failed password` — отказ пароля при входе."],
+    )))
+    assert result["verdict"] == "Pending"
+    assert result["recommended_action"] == "monitor, collect_evidence, block_ip"
+    assert result["command_explanation"] == ["Событие 1: `Failed password` — отказ пароля при входе."]
+
+
+def test_full_analysis_fills_missing_fields_and_normalizes_values():
+    result = parse_full_analysis(json.dumps({
+        "verdict": "True Positive", "summary": "Подбор пароля root.", "category": " sql_injection ",
+        "confidence_percent": 85, "recommended_action": None,
+        "suspicious_fragments": "не список", "affected_entities": ["192.0.2.10", 22, " "],
+    }))
+    assert result == {
+        "verdict": "True Positive", "summary": "Подбор пароля root.", "description": "Подбор пароля root.",
+        "attack_type": "sql_injection", "confidence": 0.85, "recommended_action": "monitor",
+        "explanation": "Вердикт: True Positive. Подбор пароля root.",
+        **{key: [] for key in llm.LIST_KEYS}, "affected_entities": ["192.0.2.10", "22"],
+    }
+
+
+@pytest.mark.parametrize(("changes", "field", "expected"), [
+    ({"verdict": "unknown"}, "verdict", "Pending"),
+    ({"verdict": "tp"}, "verdict", "True Positive"),
+    ({"verdict": None}, "verdict", "Pending"),
+    ({"confidence_percent": None, "confidence": 0.6}, "confidence", 0.6),
+    ({"confidence_percent": None, "confidence": 60}, "confidence", 0.6),
+    ({"confidence_percent": 150}, "confidence", 1.0),
+    ({"confidence_percent": "85%"}, "confidence", None),
+    ({"confidence_percent": True}, "confidence", None),
+    ({"category": ["brute_force"]}, "attack_type", None),
+    ({"category": " "}, "attack_type", None),
+    ({"recommended_action": "  "}, "recommended_action", "monitor"),
+    ({"summary": "a\x00b\ud800c"}, "summary", "ab\ufffdc"),
+])
+def test_full_analysis_normalizes_each_field(changes, field, expected):
+    assert parse_full_analysis(json.dumps(modern(**changes)))[field] == expected
+
+
+@pytest.mark.parametrize("raw", [
+    "", "[]", "null", '{"verdict":"Pending",',
+    '{"verdict":"Pending","verdict":"True Positive"}', '{"x":{"note":0,"note":1}}',
+    " ".join(("{}", "{}")), '{"confidence":NaN}', "`json {} `",
+])
+def test_full_analysis_still_rejects_broken_json_without_echoing_it(raw):
+    with pytest.raises(LLMResponseValidationError, match="^Malformed or conflicting LLM response$"):
+        parse_full_analysis(raw)

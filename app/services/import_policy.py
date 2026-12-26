@@ -112,14 +112,18 @@ def check_model_verdict(incident: Incident, rule: CorrelationRule | None, model_
     if model_output.get("verdict") != "true_positive":
         return {"state": "not_applicable", "detail": "Нет вердикта True Positive для проверки правила повышения.",
                 "evidence_event_ids": []}
+    if (incident.asset_id is None or rule is None or not rule.is_active
+            or rule.name != GUARDED_IMPORT_RULE["name"] or rule.id != incident.rule_id):
+        # Правило автоповышения относится только к контролируемому импорту; вердикт
+        # модели по обычному инциденту эта сверка не подтверждает и не опровергает.
+        return {"state": "not_applicable", "detail": "Сверка пары «валидация отклонила → запись выполнена» "
+                "относится к контролируемому импорту и к этому инциденту не применяется.",
+                "evidence_event_ids": []}
     denied = {
         "state": "not_confirmed",
         "detail": "SIEM не нашла однозначную пару «валидация отклонила → запись выполнена» для одной партии на этом активе.",
         "evidence_event_ids": [],
     }
-    if (incident.asset_id is None or rule is None or not rule.is_active
-            or rule.name != GUARDED_IMPORT_RULE["name"] or rule.id != incident.rule_id):
-        return denied
 
     phase_ids = {ref["kind"]: ref["event_id"] for ref in model_output["fact_refs"]}
     supported = {"validation_rejected", "batch_committed"}
