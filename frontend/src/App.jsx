@@ -162,7 +162,7 @@ export default function App({ user, onLogout }) {
       const last = completedJob
         ? detail?.analyses?.find(item => item.id === completedJob.analysis_id)
         : latest;
-      const next = last ? { ...analysisFromHistory(last), version: last.id, model: last.model } : null;
+      const next = last ? { ...analysisFromHistory(last), version: last.id } : null;
       setAnalysis(prev => last && (completedJob ||
         (prev?.version === next?.version && prev?.fromHistory === false))
         ? { ...next, fromHistory: false }
@@ -1022,7 +1022,7 @@ export default function App({ user, onLogout }) {
                       const verdict = structuredAnalysis({ response_raw: a.response_raw }).verdict;
                       return (
                         <div className="history-item" key={a.id}>
-                          <div className="history-head"><strong>{a.model || 'LLM'}</strong><span>{formatDate(a.created_at)}</span></div>
+                          <div className="history-head"><span>{formatDate(a.created_at)}</span></div>
                           <div className="history-meta">
                             {badge && <span className={`initiated-badge ${badge.cls}`} title={badge.title}>{badge.text}</span>}
                             {verdict && <span className="chip">{verdict}</span>}

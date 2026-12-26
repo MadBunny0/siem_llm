@@ -36,7 +36,6 @@ export default function AnalysesView({ onOpenIncident }) {
           <table className="table">
             <thead>
               <tr>
-                <th>Модель</th>
                 <th>Инцидент</th>
                 <th>Тип атаки</th>
                 <th>Уверенность</th>
@@ -48,7 +47,6 @@ export default function AnalysesView({ onOpenIncident }) {
             <tbody>
               {items.map(a => (
                 <tr key={a.id}>
-                  <td><span className="chip accent">{a.model || '—'}</span></td>
                   <td>
                     <button className="link-btn" onClick={() => onOpenIncident(a.incident_id)} title="Открыть инцидент">
                       #{a.incident_id}
