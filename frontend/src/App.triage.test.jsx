@@ -41,7 +41,7 @@ it('passes analyst preparation through one explicit review and waits for the act
   });
   render(<App user={{username:'operator',role:'analyst'}} />);
   fireEvent.click(await screen.findByRole('button',{name:/#11 ·/}));
-  const prepare=await screen.findByRole('button',{name:'Подготовить сбор артефактов Linux'});
+  const prepare=await screen.findByRole('button',{name:'Сбор артефактов'});
   await waitFor(()=>expect(prepare).toBeEnabled());
   fireEvent.click(prepare);
   const preview=await screen.findByRole('region',{name:'Маршрут реагирования'});

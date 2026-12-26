@@ -521,6 +521,7 @@ describe('actionShortLabel — короткие подписи для кнопо
     expect(actionShortLabel('isolate_host')).toBe('Изолировать узел');
     expect(actionShortLabel('block_ip')).toBe('Блокировать IP');
     expect(actionShortLabel('disable_account')).toBe('Отключить учётную запись');
+    expect(actionShortLabel('terminate_vpn')).toBe('Отключить учётную запись');
   });
 
   it('неизвестное действие → сам код', () => {

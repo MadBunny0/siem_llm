@@ -2174,18 +2174,23 @@ button:focus-visible {
   gap: 8px;
 }
 
-/* ---------- Грид кнопок всех действий playbook ---------- */
+/* ---------- Кнопки всех действий playbook ---------- */
 
+/* Кнопки — по ширине своей подписи, с переносом на новую строку: равные
+   колонки грида в узкой панели обрезали длинные подписи многоточием */
 .playbook-actions-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 9px;
 }
 
 /* Компактная кнопка в стиле .exec-btn: на кнопке только короткая подпись,
-   полное описание — в tooltip (кнопки не перегружаем текстом) */
+   полное описание — в tooltip (кнопки не перегружаем текстом).
+   Обрезание многоточием — только если подпись шире всей панели */
 .pb-action-btn {
+  flex: 0 1 auto;
+  max-width: 100%;
   border: 1px solid #2c5c49;
   background: #14332a;
   color: #67d9a9;

@@ -357,7 +357,7 @@ const ACTION_SHORT_RU = {
   block_ip: 'Блокировать IP',
   disable_account: 'Отключить учётную запись',
   valid_action: 'Закрыть как VA',
-  terminate_vpn: 'Заблокировать VPN-доступ',
+  terminate_vpn: 'Отключить учётную запись',
 };
 
 export function actionShortLabel(action) {

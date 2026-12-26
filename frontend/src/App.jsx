@@ -918,7 +918,7 @@ export default function App({ user, onLogout }) {
                 <button type="button" className="pb-action-btn"
                   disabled={!!triageMark || actionBlocked}
                   onClick={() => prepareAction('collect_evidence')}>
-                  {collectPlan ? 'Открыть маршрут сбора артефактов Linux' : 'Подготовить сбор артефактов Linux'}
+                  {collectPlan ? 'Сбор артефактов · открыть маршрут' : 'Сбор артефактов'}
                 </button>
                 {currentTriage && (
                   <TriageArtifacts key={`${selected.id}:${analysisVersion}:${triageMark.attempt_id}`}
