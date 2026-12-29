@@ -7,6 +7,8 @@
 
 from datetime import datetime, timezone
 
+from typing import Literal
+
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Response
 from sqlalchemy import String, case, cast, func, or_, select
 from sqlalchemy.orm import Session, selectinload
@@ -22,7 +24,7 @@ from app.db import get_db
 from app.models import AnalysisJob, Asset, Incident, ResponseAction, ResponsePlan, User
 from app.schemas import (
     AnalysisJobOut, ExecuteActionIn, IncidentDetailOut, IncidentOut, IncidentPageOut, IncidentStatusIn,
-    PrepareActionIn, ReportedCauseOut, ResponsePlanOut,
+    PrepareActionIn, ReportedCauseOut, ResponsePlanOut, VPNLifecycleConfirmationIn,
 )
 from app.services.audit import audit
 from app.services.auth import get_current_user, require_admin
@@ -37,6 +39,7 @@ from app.services.network_zones import resolve_source_zones
 from app.services.llm_contract import incident_source_cause
 from app.services.triage_artifacts import ensure_triage_route, final_view, prepare_triage_route
 from app.services.vpn_control import VPN_ACTION, VPNControlError, ensure_vpn_route, prepare_vpn_route
+from app.services.vpn_lifecycle import VPNAttemptUnavailable, VPNLifecycleConflict, operate_vpn
 
 router = APIRouter()
 
@@ -475,6 +478,49 @@ def execute_action(
 ):
     """Submit one prepared plan that does not require the administrator route."""
     return _submit_action(db, incident_id, payload, user, admin_confirmation=False)
+
+
+@router.post("/incidents/{incident_id}/vpn/{attempt_id}/status")
+def vpn_response_status(
+    incident_id: int, attempt_id: int, response: Response,
+    db: Session = Depends(get_db), admin: User = Depends(require_admin),
+):
+    return _operate_vpn_response(db, admin, response, incident_id, attempt_id, "status")
+
+
+@router.post("/incidents/{incident_id}/vpn/{attempt_id}/{operation}")
+def confirm_vpn_response_operation(
+    incident_id: int, attempt_id: int, operation: Literal["continue", "restore"],
+    payload: VPNLifecycleConfirmationIn, response: Response,
+    db: Session = Depends(get_db), admin: User = Depends(require_admin),
+):
+    return _operate_vpn_response(db, admin, response, incident_id, attempt_id, operation, payload.observation_id)
+
+
+def _operate_vpn_response(db: Session, admin: User, response: Response, incident_id: int, attempt_id: int,
+                          operation: str, observation_id: str | None = None) -> dict:
+    def validate_continue(incident: Incident, record: ResponseAction) -> None:
+        ensure_incident_open(incident, "продолжение отключения VPN недоступно")
+        playbook, validation = _validate_with_playbook(db, incident, VPN_ACTION, admin_confirmed=True)
+        if not validation["approved"] or playbook is None or playbook.id != record.playbook_id:
+            raise VPNLifecycleConflict("Политика отключения VPN или сценарий изменились.")
+        try:
+            current_scope = response_scope(incident, VPN_ACTION)
+        except PlanUnavailable as exc:
+            raise VPNLifecycleConflict("События больше не подтверждают выбранную VPN-цель.") from exc
+        original_scope = record.metadata_json["route"]["scope"]
+        if any(current_scope[key] != original_scope[key] for key in ("asset_id", "asset_name", "target")):
+            raise VPNLifecycleConflict("События или защищаемый актив указывают на другую VPN-цель.")
+
+    try:
+        result = operate_vpn(db, incident_id, attempt_id, admin, operation,
+                             observation_id=observation_id, validate_continue=validate_continue)
+    except VPNAttemptUnavailable:
+        raise HTTPException(status_code=404, detail="Активная VPN-попытка не найдена.") from None
+    except VPNLifecycleConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    response.headers["Cache-Control"] = "no-store"
+    return result
 
 
 @router.get("/incidents/{incident_id}/triage/{attempt_id}")

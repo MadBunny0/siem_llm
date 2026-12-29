@@ -28,6 +28,7 @@ import ResponsesView from './components/ResponsesView.jsx';
 import { request } from './api.js';
 import { AssessmentEvidence, FailedAnalysis, SourceReportedCause } from './components/AssessmentEvidence.jsx';
 import { ActionPlanPreview } from './components/ActionPlanPreview.jsx';
+import { VpnAccess } from './components/VpnAccess.jsx';
 import { TriageArtifacts, TRIAGE_PROFILE } from './components/TriageArtifacts.jsx';
 import { actionPlanRequest, reactionStateLabel, reactionSucceeded, resetOutcomeMessage, vpnPlanHasVerifiedRoute } from './lib/actionPlans.js';
 import { ANALYSIS_BLOCK_LABELS, TABS, TAB_META, latestAnalysis } from './constants.js';
@@ -308,6 +309,10 @@ export default function App({ user, onLogout }) {
   // в localStorage того, кто запускал.
   const manualRuns = incidentDetail?.manual_actions || {};
   const triageMark = manualRuns.collect_evidence;
+  const vpnMark = manualRuns.terminate_vpn;
+  const vpnRestored = vpnMark?.state === 'vpn_access_restored';
+  const showVpnAccess = isAdmin && detailMatchesSelection && !!vpnMark?.vpn_revocation &&
+    Number.isInteger(vpnMark.attempt_id) && !vpnRestored && vpnMark.state !== 'not_started';
   const currentTriage = incidentDetail?.id === selected?.id &&
     Number.isInteger(analysisVersion) && triageMark?.triage_profile === TRIAGE_PROFILE &&
     Number.isInteger(triageMark.attempt_id) && triageMark.attempt_id > 0;
@@ -504,6 +509,12 @@ export default function App({ user, onLogout }) {
       actionRequestRef.current = false;
       setExecuteBusy(null);
     }
+  }
+
+  async function refreshVpnAttempt(incidentId, updated) {
+    if (selectedIdRef.current !== incidentId) return;
+    if (updated.state === 'vpn_access_restored') showToast(reactionStateLabel(updated.state));
+    await loadIncidentDetail(incidentId);
   }
 
   async function resetActionMarks() {
@@ -872,7 +883,7 @@ export default function App({ user, onLogout }) {
                           <span className="result-action">{r.action || 'действие'}</span>
                           <b className={validationBadge.cls}>{validationBadge.text}</b>
                           <b className={executionBadge.cls}>{executionBadge.text}</b>
-                          {!mark && canPrepare && (
+                          {(!mark || (r.action === 'terminate_vpn' && vpnRestored)) && canPrepare && (
                             <button
                               className="exec-btn exec-run"
                               onClick={() => prepareAction(r.action)}
@@ -938,7 +949,7 @@ export default function App({ user, onLogout }) {
                 )}
                 <div className="playbook-actions-grid">
                   {PLAYBOOK_ACTIONS.filter(action => action !== 'collect_evidence').map(action => {
-                    const mark = manualRuns[action];
+                    const mark = action === 'terminate_vpn' && vpnRestored ? null : manualRuns[action];
                     const hasPlan = actionPlans.some(plan => plan.action === action &&
                       (action !== 'terminate_vpn' || vpnPlanHasVerifiedRoute(plan)));
                     return (
@@ -964,6 +975,11 @@ export default function App({ user, onLogout }) {
                       </span>
                     ))}
                   </div>
+                )}
+                {showVpnAccess && (
+                  <VpnAccess key={`${selected.id}:${vpnMark.attempt_id}`} incidentId={selected.id}
+                    attemptId={vpnMark.attempt_id} disabled={!!executeBusy || statusBusy}
+                    onUpdated={refreshVpnAttempt} />
                 )}
                 <small className="playbook-actions-hint">
                   Сначала проверяются цель и агент. Команда не отправляется, пока вы не проверите сохранённый маршрут.

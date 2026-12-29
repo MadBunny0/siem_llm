@@ -256,6 +256,10 @@ class ExecuteActionIn(PrepareActionIn):
     plan_id: int = Field(gt=0, strict=True)
 
 
+class VPNLifecycleConfirmationIn(BaseModel):
+    observation_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
 # ---------------------------------------------------------------------------
 # Реакции на ВМ (stage-23): агрегат активных реальных реакций по всем
 # инцидентам (вкладка «Реакции (ВМ)», GET /responses/state)

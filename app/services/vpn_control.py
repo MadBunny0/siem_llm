@@ -23,6 +23,9 @@ _IDENTITY_KEYS = {"profile", "server", "generation", "binding"}
 _STATES = {
     "revoke": {"revoked", "not_revoked", "revoke_unknown"},
     "disconnect": {"disconnected", "no_session", "session_unknown"},
+    "status": {"clear", "blocked_session_active", "blocked_session_absent", "blocked_session_unknown",
+               "foreign_block", "status_unknown", "restored"},
+    "restore": {"restored", "restore_unknown", "restore_rejected"},
 }
 
 
@@ -145,9 +148,11 @@ def valid_vpn_route(route: object) -> bool:
 
 def prepare_vpn_route(scope: dict) -> dict:
     _, _, endpoint = _address()
-    # The event account only checks for a mismatch: only the authenticated
-    # inventory's pinned account and certificate are ever sent for an effect.
-    identity = _request("binding", {key: scope[key] for key in ("asset_id", "asset_name")})
+    # The event account only narrows lookup in the authenticated inventory.
+    # Effects still use the full, verified binding returned by the controller.
+    identity = _request("binding", {
+        "asset_id": scope["asset_id"], "asset_name": scope["asset_name"], "account": scope["target"],
+    })
     route = {"scope": scope, "vpn": identity, "vpn_endpoint": endpoint}
     if not valid_vpn_route(route) or identity["server"] != settings.vpn_control_server_id:
         raise VPNControlError

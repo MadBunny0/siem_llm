@@ -32,6 +32,8 @@ def server(monkeypatch, db_session):
         stages = []
         revoke_state = "revoked"
         session_state = "disconnected"
+        status_state = "blocked_session_absent"
+        restore_state = "restored"
         incident_id = None
         during_revoke = None
 
@@ -43,9 +45,13 @@ def server(monkeypatch, db_session):
                 if self.identity is not None:
                     identity["binding"].update(self.identity)
                 return identity
-            assert name in {"revoke", "disconnect"}
+            assert name in {"revoke", "disconnect", "status", "restore"}
             assert data["binding"]["account"] == "synthetic-user"
             self.stages.append(history(db_session, self.incident_id))
+            if name == "status":
+                return {**data, "state": self.status_state}
+            if name == "restore":
+                return {**data, "state": self.restore_state}
             if name == "revoke":
                 if self.during_revoke:
                     self.during_revoke()
@@ -176,9 +182,118 @@ def test_concurrent_confirmations_for_same_certificate_in_two_incidents(client, 
         pending = pool.submit(action, client, incident_id, first)
         try:
             assert entered.wait(7)
+            with Session(bind=db_session.bind) as read:
+                attempt_id = read.scalar(select(ResponseAction.id).where(ResponseAction.incident_id == incident_id))
+            assert pool.submit(vpn_operation, client, incident_id, attempt_id, "status").result(timeout=6).status_code == 409
             assert pool.submit(action, client, other_id, other).result(timeout=6).status_code == 409
         finally:
             finish.set()
         assert pending.result(timeout=7).json()["execution"]["state"] == "vpn_session_disconnected"
     assert [name for name, _ in effect_calls(server)] == ["revoke", "disconnect"]
     assert len(db_session.scalars(select(ResponseAction)).all()) == 1
+
+
+def vpn_operation(client, incident_id, attempt_id, operation, status=None):
+    url = f"{API}/incidents/{incident_id}/vpn/{attempt_id}/{operation}"
+    if status is None:
+        return client.post(url)
+    return client.post(url, json={"observation_id": status["observation_id"]})
+
+
+@pytest.mark.parametrize("observed, next_ops", [
+    ("clear", ["status", "revoke", "disconnect"]),
+    ("blocked_session_active", ["status", "disconnect"]),
+])
+def test_admin_continues_original_attempt_after_lost_revocation_response(client, db_session, server, observed, next_ops):
+    incident_id, plan = setup(client, db_session, server)
+    server.revoke_state = "revoke_unknown"
+    attempt_id = action(client, incident_id, plan).json()["execution"]["attempt_id"]
+    assert effect_calls(server)[0][0] == "revoke"
+    assert action(client, incident_id, plan).status_code == 409
+    server.status_state, server.revoke_state = observed, "revoked"
+    status = vpn_operation(client, incident_id, attempt_id, "status").json()
+    assert "continue" in status["available_operations"]
+    assert status["account"] == "synthetic-user"
+    assert status["certificate_serial"] == "101"
+    after_status = len(effect_calls(server))
+    result = vpn_operation(client, incident_id, attempt_id, "continue", status)
+    assert result.status_code == 200 and result.json()["state"] == "vpn_session_disconnected"
+    effects = effect_calls(server)
+    assert [name for name, _ in effects[after_status:]] == next_ops
+    assert {data["operation_id"] for _, data in effects} == {effects[0][1]["operation_id"]}
+    assert vpn_operation(client, incident_id, attempt_id, "continue", status).status_code == 409
+    assert "vpn_continuation_confirmed" in history(db_session, incident_id)
+
+
+def test_lost_disconnect_response_and_confirmed_restoration_of_closed_incident(client, db_session, server):
+    incident_id, plan = setup(client, db_session, server)
+    server.session_state = "session_unknown"
+    execution = action(client, incident_id, plan).json()["execution"]
+    assert execution["state"] == "vpn_blocked_session_unverified"
+    attempt_id = execution["attempt_id"]
+    incident = db_session.get(Incident, incident_id)
+    incident.status = "closed"
+    db_session.commit()
+    status = vpn_operation(client, incident_id, attempt_id, "status").json()
+    assert status["state"] == "vpn_blocked_no_session"
+    assert status["available_operations"] == ["restore"]
+    assert vpn_operation(client, incident_id, attempt_id, "continue", status).status_code == 409
+    result = vpn_operation(client, incident_id, attempt_id, "restore", status)
+    assert result.status_code == 200 and result.json()["state"] == "vpn_access_restored"
+    assert vpn_operation(client, incident_id, attempt_id, "restore", status).status_code == 404
+    assert [name for name, _ in effect_calls(server)] == ["revoke", "disconnect", "status", "status", "restore"]
+    assert client.get(f"{API}/incidents/{incident_id}").json()["manual_actions"]["terminate_vpn"]["state"] == "vpn_access_restored"
+    assert "vpn_restore_requested" in history(db_session, incident_id)
+    assert history(db_session, incident_id)[-1] == "vpn_restore_outcome"
+
+
+def test_reconcile_lost_restore_response_and_allow_new_attempt(client, db_session, server):
+    incident_id, plan = setup(client, db_session, server)
+    attempt_id = action(client, incident_id, plan).json()["execution"]["attempt_id"]
+    status = vpn_operation(client, incident_id, attempt_id, "status").json()
+    server.restore_state = "restore_unknown"
+    result = vpn_operation(client, incident_id, attempt_id, "restore", status)
+    assert result.status_code == 200 and result.json()["state"] == "vpn_restore_unverified"
+    fresh_plan = prepare(client, incident_id, action="terminate_vpn").json()["plan"]
+    assert action(client, incident_id, fresh_plan).status_code == 409
+    server.status_state = "restored"
+    reconciled = vpn_operation(client, incident_id, attempt_id, "status").json()
+    assert reconciled["state"] == "vpn_access_restored" and reconciled["available_operations"] == []
+    second = action(client, incident_id, fresh_plan).json()["execution"]
+    assert second["state"] == "vpn_session_disconnected" and second["attempt_id"] != attempt_id
+    assert vpn_operation(client, incident_id, attempt_id, "restore", status).status_code == 404
+    assert client.get(f"{API}/incidents/{incident_id}").json()["manual_actions"]["terminate_vpn"]["attempt_id"] == second["attempt_id"]
+
+
+def test_recovery_rechecks_state_and_requires_admin_bound_confirmation(client, db_session, server):
+    from app.main import app
+
+    incident_id, plan = setup(client, db_session, server)
+    attempt_id = action(client, incident_id, plan).json()["execution"]["attempt_id"]
+    app.dependency_overrides[get_current_user] = lambda: User(id=1, username="tester", role="analyst")
+    assert vpn_operation(client, incident_id, attempt_id, "status").status_code == 403
+    app.dependency_overrides[get_current_user] = lambda: User(id=1, username="tester", role="admin")
+    assert vpn_operation(client, incident_id + 1, attempt_id, "status").status_code == 404
+    status = vpn_operation(client, incident_id, attempt_id, "status").json()
+    assert vpn_operation(client, incident_id, attempt_id, "restore", {"observation_id": "f" * 32}).status_code == 409
+    server.status_state = "foreign_block"
+    changed = vpn_operation(client, incident_id, attempt_id, "restore", status)
+    assert changed.status_code == 200
+    assert changed.json()["available_operations"] == [] and changed.json()["requires_new_confirmation"]
+    assert "restore" not in [name for name, _ in effect_calls(server)]
+    assert vpn_operation(client, incident_id, attempt_id, "restore", status).status_code == 409
+
+
+def test_reconcile_recorded_dispatch_after_worker_stops(client, db_session, server):
+    from app.services.execution import claim_response
+    from app.services.response_plans import lock_incident
+
+    incident_id, plan = setup(client, db_session, server)
+    incident = lock_incident(db_session, incident_id)
+    saved_plan = db_session.get(ResponsePlan, plan["id"])
+    attempt_id, _ = claim_response(db_session, incident, saved_plan, "tester", admin_confirmed=True)
+    assert not effect_calls(server)
+    server.status_state = "clear"
+    status = vpn_operation(client, incident_id, attempt_id, "status").json()
+    assert status["available_operations"] == ["continue"]
+    assert vpn_operation(client, incident_id, attempt_id, "continue", status).json()["state"] == "vpn_session_disconnected"

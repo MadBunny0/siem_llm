@@ -1,5 +1,6 @@
 """Submit only frozen response plans and record attempts before transport."""
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
 from uuid import uuid4
@@ -36,7 +37,10 @@ VPN_BLOCKED_SESSION_UNVERIFIED = "vpn_blocked_session_unverified"
 VPN_SESSION_DISCONNECTED = "vpn_session_disconnected"
 VPN_BLOCKED_NO_SESSION = "vpn_blocked_no_session"
 VPN_VERIFIED_OUTCOMES = {VPN_SESSION_DISCONNECTED, VPN_BLOCKED_NO_SESSION}
-VPN_KEEP_MARKS = VPN_VERIFIED_OUTCOMES | {VPN_REVOKE_UNKNOWN, VPN_BLOCKED_SESSION_UNVERIFIED}
+VPN_RESTORE_UNVERIFIED = "vpn_restore_unverified"
+VPN_ACCESS_RESTORED = "vpn_access_restored"
+VPN_KEEP_MARKS = VPN_VERIFIED_OUTCOMES | {VPN_REVOKE_UNKNOWN, VPN_BLOCKED_SESSION_UNVERIFIED, VPN_RESTORE_UNVERIFIED}
+VPN_LIFECYCLE_STATES = VPN_KEEP_MARKS | {DISPATCHING}
 
 
 def supports_response(action: str) -> bool:
@@ -63,7 +67,8 @@ def _mark(incident: Incident, record_id: int, action: str, metadata: dict) -> No
     public_vpn = {}
     vpn = metadata.get("vpn")
     if action == VPN_ACTION and isinstance(vpn, dict):
-        public_vpn = {"vpn_revocation": vpn.get("revocation"), "vpn_session": vpn.get("session")}
+        public_vpn = {"vpn_revocation": vpn.get("revocation"), "vpn_session": vpn.get("session"),
+                      "vpn_restore": (vpn.get("restore") or {}).get("state")}
     incident.manual_actions = {
         **(incident.manual_actions or {}),
         action: {
@@ -82,20 +87,37 @@ def _mark(incident: Incident, record_id: int, action: str, metadata: dict) -> No
     }
 
 
+def _vpn_lock_key(route: dict) -> int:
+    authority, fingerprint, _ = plan_fingerprint(route)
+    guard = sha256(f"siem:vpn:{authority}:{fingerprint}".encode()).digest()[:8]
+    return int.from_bytes(guard, "big", signed=True)
+
+
+def _try_vpn_lock(connection, route: dict) -> bool:
+    return connection.scalar(text("SELECT pg_try_advisory_xact_lock(:guard)"), {"guard": _vpn_lock_key(route)})
+
+
+@contextmanager
+def vpn_operation_guard(db: Session, route: dict):
+    # A separate transaction keeps this lock across the durable stage commits.
+    with db.get_bind().begin() as connection:
+        yield _try_vpn_lock(connection, route)
+
+
 def _live_attempt(db: Session, incident_id: int, plan: ResponsePlan) -> bool:
     requested_route = plan_fingerprint(plan.route)
     if plan.action == VPN_ACTION:
-        authority, fingerprint, _ = requested_route
-        # Serialize the *certificate* even when two different incidents refer
-        # to it. Commit the first claim before releasing this PostgreSQL lock.
-        guard = sha256(f"siem:vpn:{authority}:{fingerprint}".encode()).digest()[:8]
-        db.execute(text("SELECT pg_advisory_xact_lock(:guard)"), {"guard": int.from_bytes(guard, "big", signed=True)})
+        _, fingerprint, _ = requested_route
+        # A busy operation may be committing to the currently locked incident.
+        # Try the shared certificate lock without waiting for that commit.
+        if not _try_vpn_lock(db, plan.route):
+            return True
         identity = ResponseAction.metadata_json["route"]["vpn"]
         previous = db.scalar(select(ResponseAction.id).where(
             ResponseAction.action_type == VPN_ACTION,
             identity["server"].as_string() == plan.route["vpn"]["server"],
             identity["binding"]["fingerprint"].as_string() == fingerprint,
-            ResponseAction.metadata_json["state"].as_string().in_(VPN_KEEP_MARKS | {DISPATCHING}),
+            ResponseAction.metadata_json["state"].as_string().in_(VPN_LIFECYCLE_STATES),
         ).limit(1))
         return previous is not None
     for record in db.scalars(
@@ -267,7 +289,9 @@ def _vpn_stage(db: Session, incident_id: int, record_id: int, *, event: str,
     marker = (incident.manual_actions or {}).get(VPN_ACTION) or {}
     if marker.get("attempt_id") == record_id:
         _mark(incident, record_id, VPN_ACTION, record.metadata_json)
-    audit(event, {"attempt_id": record_id, "action": VPN_ACTION, "by": saved.get("requested_by"),
+    audit(event, {"attempt_id": record_id, "action": VPN_ACTION, "operation_id": operation_id,
+                  "by": job.get("stage_operator", saved.get("requested_by")),
+                  "original_requester": saved.get("requested_by"),
                   "asset_id": scope["asset_id"], "target": scope["target"],
                   "server": identity["server"], "certificate_serial": identity["binding"]["serial"],
                   "certificate_fingerprint": identity["binding"]["fingerprint"], **changes},
@@ -277,7 +301,7 @@ def _vpn_stage(db: Session, incident_id: int, record_id: int, *, event: str,
     return committed
 
 
-def _dispatch_vpn(db: Session, incident_id: int, record_id: int) -> dict | None:
+def dispatch_vpn_stages(db: Session, incident_id: int, record_id: int) -> dict | None:
     saved = _vpn_stage(db, incident_id, record_id, event="vpn_revocation_requested", expected="pending", expected_session="not_requested",
                        changes={"revocation": "requested"}, state=DISPATCHING,
                        detail="Запрошена серверная блокировка VPN-сертификата.")
@@ -307,11 +331,16 @@ def _dispatch_vpn(db: Session, incident_id: int, record_id: int) -> dict | None:
                          detail="На VPN-сервере подтверждён запрет сертификата. Сессия ещё не проверена.")
     if blocked is None:
         return None
+    return disconnect_vpn(db, incident_id, record_id)
+
+
+def disconnect_vpn(db: Session, incident_id: int, record_id: int) -> dict | None:
     dispatched = _vpn_stage(db, incident_id, record_id, event="vpn_disconnect_requested", expected="verified", expected_session="not_requested",
                             changes={"session": "requested"}, state=VPN_BLOCKED_SESSION_UNVERIFIED,
                             detail="Сертификат заблокирован. Запрошен разрыв только этой сессии.")
     if dispatched is None:
         return None
+    route, operation_id = dispatched["route"], dispatched["vpn"]["operation_id"]
     try:
         session = vpn_effect("disconnect", route, operation_id)
     except VPNControlError:
@@ -332,6 +361,20 @@ def dispatch_response(
     db: Session, incident_id: int, action: str, record_id: int, metadata: dict,
     validation: dict, playbook_fields: dict, confirmed_by: str | None = None,
 ) -> dict:
+    if action == VPN_ACTION and valid_vpn_route(metadata.get("route")):
+        with vpn_operation_guard(db, metadata["route"]) as acquired:
+            if not acquired:
+                return {**playbook_fields, "executed": False, "action": action, "mode": "real",
+                        "state": DISPATCHING, "reason": "vpn_operation_busy", "attempt_id": record_id,
+                        "result": "Другая проверка уже работает с этим сертификатом. Проверьте состояние VPN."}
+            return _dispatch_response(db, incident_id, action, record_id, metadata, validation, playbook_fields, confirmed_by)
+    return _dispatch_response(db, incident_id, action, record_id, metadata, validation, playbook_fields, confirmed_by)
+
+
+def _dispatch_response(
+    db: Session, incident_id: int, action: str, record_id: int, metadata: dict,
+    validation: dict, playbook_fields: dict, confirmed_by: str | None,
+) -> dict:
     transport = metadata.get("wazuh") or {}
     if not supports_response(action):
         outcome = {"state": NOT_STARTED, "reason": "response_retired",
@@ -341,7 +384,7 @@ def dispatch_response(
             return {**playbook_fields, "executed": False, "action": action, "mode": "real",
                     "state": NOT_STARTED, "reason": "vpn_route_unverified", "attempt_id": record_id,
                     "result": "Маршрут или подтверждение VPN не проверены. Команда не отправлена."}
-        outcome = _dispatch_vpn(db, incident_id, record_id)
+        outcome = dispatch_vpn_stages(db, incident_id, record_id)
         if outcome is None:
             return {**playbook_fields, "executed": False, "action": action, "mode": "real",
                     "state": DISPATCHING, "reason": "vpn_attempt_already_claimed", "attempt_id": record_id,
@@ -417,7 +460,7 @@ def _undo_saved(db: Session, incident_id: int, record_id: int, requested_by: str
     action, metadata = record.action_type, dict(record.metadata_json or {})
     mapping = WAZUH_AR_COMMANDS.get(action)
     if mapping is None or mapping[2] is None:
-        detail = ("VPN-запрет не снимается, сессия не восстанавливается. Повторная команда не отправлена."
+        detail = ("Для снятия VPN-запрета используйте отдельное подтверждение восстановления доступа."
                   if action == VPN_ACTION else "Для этой записи откат не предусмотрен.")
         return _undo_outcome(action, NOT_STARTED, detail, "rollback_not_supported")
 
@@ -479,5 +522,5 @@ def undo_incident_real_actions(db: Session, incident: Incident, requested_by: st
         ).order_by(ResponseAction.id)
     )
     record_ids = [record.id for record in records
-                  if (record.metadata_json or {}).get("state") != NOT_STARTED]
+                  if (record.metadata_json or {}).get("state") not in {NOT_STARTED, VPN_ACCESS_RESTORED}]
     return [_undo_saved(db, incident_id, record_id, requested_by) for record_id in record_ids]

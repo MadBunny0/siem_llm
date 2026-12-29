@@ -85,7 +85,7 @@ def response_scope(incident: Incident, action: str) -> dict:
     if action == "block_ip":
         candidates = source_ips
     elif action == VPN_ACTION:
-        # Evidence can contradict the verified VPN inventory, not supply a route.
+        # A unique observed account narrows the lookup in the verified VPN inventory.
         candidates = accounts
     elif action == "isolate_host":
         candidates = {asset.name}

@@ -38,7 +38,9 @@ export function reactionStateLabel(state) {
   switch (state) {
     case 'confirmed': return 'Исполнение подтверждено';
     case 'vpn_session_disconnected': return 'VPN-доступ заблокирован, сессия разорвана';
-    case 'vpn_blocked_no_session': return 'VPN-доступ заблокирован, активной сессии не было';
+    case 'vpn_blocked_no_session': return 'VPN-доступ заблокирован, активная сессия отсутствует';
+    case 'vpn_access_restored': return 'VPN-доступ восстановлен';
+    case 'vpn_restore_unverified': return 'Восстановление VPN-доступа не подтверждено';
     case 'vpn_blocked_session_unverified': return 'VPN-доступ заблокирован, разрыв сессии не подтверждён';
     case 'vpn_revoke_unknown': return 'Блокировка VPN не подтверждена; разрыв сессии не запускался';
     case 'manager_accepted': return 'Принято менеджером, исполнение не подтверждено';
