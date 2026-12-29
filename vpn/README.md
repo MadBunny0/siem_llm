@@ -6,11 +6,12 @@ direct it at the old lab instance without reprovisioning. Persistent absence
 of a registration or any ambiguity must prevent the playbook.
 
 1. With one dedicated client-issuing CA, enroll exactly one public leaf
-   certificate per VPN account (account = certificate CN). Give every asset,
-   certificate serial (canonical decimal), SHA-256 leaf fingerprint (lowercase
-   hex without colons), and CN a unique binding. The file is provisioned
-   independently of SIEM, not from incident events. Example format (dummy
-   certificate identity):
+   certificate per VPN account (account = certificate CN). Each CN,
+   certificate serial (canonical decimal), and SHA-256 leaf fingerprint
+   (lowercase hex without colons) must be unique. Asset ID and name identify
+   one asset and may appear together on multiple account bindings.
+   SIEM resolves an exact asset-and-account match in this independently
+   provisioned file. Example format (dummy certificate identity):
    ```json
    {
      "server":"lab-vpn",
@@ -26,8 +27,11 @@ of a registration or any ambiguity must prevent the playbook.
    and the adapter must run as the same dedicated unprivileged user (or the
    management socket is created by root on its behalf); do not give this
    account unrelated files or capabilities. Prepare a persistent private
-   revoke directory owned and writable by that user. Do not reset the
-   directory on restart. Back it up without exposing certificate identity.
+   revoke directory owned and writable by that user. Preserve both the
+   blocks and restore receipts on restart, and protect their backups.
+   Controller instances serialize supported operations with a directory
+   lock. Stop the controller before any out-of-band maintenance of this
+   directory.
 3. In the dedicated OpenVPN server profile, in addition to the normal TLS
    settings and the dedicated CA, use:
    ```text
@@ -46,14 +50,18 @@ of a registration or any ambiguity must prevent the playbook.
    Ensure default OpenVPN leaf CN verification is in effect.
 4. Install the complete OpenVPN profile as a non-writable, root-owned
    file in immutable directories. Use supported literal directives only,
-   no nested config or command-line overrides. Obtain its SHA-256 and
-   launch OpenVPN with exactly `/usr/sbin/openvpn --config /etc/siem-vpn/server.conf`
-   after saving the file. The adapter verifies its connected Unix peer
-   identifies that binary and exact invocation and that the pinned file
-   predates the running process; an unreadable peer identity blocks
-   actions. If the OS prevents inspecting a daemon that dropped credentials
-   after startup, do not disable the check; use a dedicated service identity
-   with the required startup capabilities (no post-start UID transition).
+   no nested config or command-line overrides. Obtain its SHA-256. Run
+   this preflight in a separate process before starting OpenVPN:
+   ```text
+   /opt/siem-vpn/openvpn_control.py check-launch /etc/siem-vpn/inventory.json INVENTORY_SHA256 /var/lib/siem-vpn/revoked --management /run/siem-vpn/openvpn.sock --server-config /etc/siem-vpn/server.conf --server-config-sha256 SERVER_CONFIG_SHA256 --openvpn-binary /usr/sbin/openvpn
+   ```
+   In systemd use the preflight as `ExecStartPre` and use exactly
+   `/usr/sbin/openvpn --config /etc/siem-vpn/server.conf` as `ExecStart`.
+   The preflight waits for a freshly written profile to predate Linux's
+   tick-rounded process start time. The controller still checks the pinned
+   profile against the start time, executable and exact invocation of
+   the connected Unix peer. Use a dedicated service identity with the needed
+   startup capabilities if a post-start UID transition prevents peer inspection.
 5. Launch the standalone adapter only on the dedicated instance's host. Use a
    private bind IP and a purpose-specific mTLS CA **with only the dedicated
    SIEM client as a client certificate holder**. Provision the server
@@ -67,12 +75,29 @@ of a registration or any ambiguity must prevent the playbook.
    Internet routes. Do not mount the OpenVPN management socket in SIEM.
 
 OpenVPN rejects the registered serial on subsequent connections using its
-native directory CRL. Then the adapter independently resolves exactly one
-live session for that TLS-verified account and closes that numeric session
-on the same local management connection, without a service restart. Missing
-or ambiguous replies are not a successful disconnect. No automatic
-un-revocation is provided. Provisioning a different authentication backend
-or rotating a certificate for the account requires explicit administration.
+native directory CRL. The controller resolves exactly one live session for
+that TLS-verified account and closes that numeric session on the same local
+management connection. It checks subsequent status for the selected account.
+This process leaves the VPN service running.
+
+`/v1/status` uses the saved binding and operation ID to report whether
+the serial is clear, blocked by that operation, blocked by another operation,
+restored, or unverified. For its own block, it also reports whether the
+session is present, absent, or unverified. This request does not change VPN
+access. An administrator can use the result to decide whether to resume the
+same operation in SIEM.
+
+`/v1/restore` explicitly moves only that operation's verified marker to a
+durable restore receipt. OpenVPN's directory CRL reads the exact decimal
+serial filename, so a receipt does not block connections. SIEM can query
+the result after a lost response. An old operation cannot remove a newer
+block or reapply its own restored block. Restoring access lets the client
+connect again using its enrolled certificate.
+
+The controller logs fixed operation, outcome and diagnostic codes, plus the
+generated operation ID when known. Match this ID with SIEM audit when
+investigating an unknown outcome. Keep certificate identities and raw
+management responses out of the controller log.
 
 References: [OpenVPN 2.6 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/);
 [OpenVPN management protocol](https://github.com/OpenVPN/openvpn/blob/master/doc/management-notes.txt).

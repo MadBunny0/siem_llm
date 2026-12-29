@@ -2,12 +2,15 @@
 """Dedicated OpenVPN Community access-revocation service, off unless launched."""
 import argparse
 import csv
+import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import ipaddress
 import json
+import logging
 import os
 import re
+import secrets
 import shlex
 import socket
 import ssl
@@ -23,11 +26,43 @@ MAX_JSON = 4096
 MAX_STATUS = 65536
 DISCONNECT_VERIFY_SECONDS = 7.0
 STATUS_INTERVAL = 0.4
-OPS = {"/v1/binding", "/v1/revoke", "/v1/disconnect"}
+PROFILE_READY_SECONDS = 2.0
+PROFILE_CLOCK_MARGIN_NS = 50_000_000
+OPS = {"/v1/binding", "/v1/revoke", "/v1/disconnect", "/v1/status", "/v1/restore"}
+LOG = logging.getLogger("siem-vpn")
+MANAGEMENT_ERRORS = (ValueError, OSError, csv.Error)
+MANAGEMENT_REASONS = {
+    "invalid management socket": "management_socket",
+    "unexpected OpenVPN management peer": "daemon_peer",
+    "unexpected OpenVPN executable": "daemon_binary",
+    "unexpected OpenVPN launch arguments": "daemon_arguments",
+    "missing OpenVPN start metadata": "daemon_start",
+    "OpenVPN configuration changed after launch": "daemon_config_timestamp",
+    "pinned file changed": "pinned_file",
+    "unverified server profile": "daemon_profile",
+}
 
 
 class Invalid(ValueError):
     """Invalid or stale request, enrollment or provisioned state."""
+
+
+def report(operation, state, reason, operation_id=None):
+    # Only caller-selected codes and an already validated correlation ID.
+    # Neither the management response nor credentials enter the local journal.
+    LOG.log(logging.WARNING if reason else logging.INFO,
+            "operation=%s state=%s reason=%s operation_id=%s",
+            operation, state, reason or "-", operation_id or "-")
+
+
+def management_reason(error):
+    if isinstance(error, TimeoutError):
+        return "management_timeout"
+    if isinstance(error, OSError):
+        return "management_io"
+    if isinstance(error, Invalid):
+        return MANAGEMENT_REASONS.get(str(error), "management_status")
+    return "management_status"
 
 
 def match(regex, value):
@@ -101,6 +136,8 @@ def pinned_file(path, expected):
                     or info.st_mode & 0o022 or info.st_nlink != 1):
                 raise Invalid("unsafe pinned file")
             data = stream.read(65537)
+            if os.fstat(stream.fileno()).st_ctime_ns != info.st_ctime_ns:
+                raise Invalid("pinned file changed")
     finally:
         os.close(dfd)
     if len(data) > 65536 or hashlib.sha256(data).hexdigest() != expected:
@@ -117,9 +154,13 @@ def inventory(path, expected):
         raise Invalid("invalid inventory")
     for binding in result["bindings"]:
         validate_binding(binding)
-    for key in ("asset_id", "asset_name", "account", "serial", "fingerprint"):
+    for key in ("account", "serial", "fingerprint"):
         if len({b[key] for b in result["bindings"]}) != len(result["bindings"]):
             raise Invalid("ambiguous inventory")
+    assets = {(b["asset_id"], b["asset_name"]) for b in result["bindings"]}
+    if (len({asset_id for asset_id, _ in assets}) != len(assets)
+            or len({name for _, name in assets}) != len(assets)):
+        raise Invalid("ambiguous inventory")
     return result
 
 
@@ -147,25 +188,63 @@ def verify_peer(path, generation, revoked, depth, env):
         os.close(dfd)
 
 
-def marker(dfd, serial, operation, *, create=False):
-    if create:
-        try:
-            fd = os.open(serial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                         0o640, dir_fd=dfd)
-        except FileExistsError:
-            pass
-        else:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(operation.encode("ascii") + b"\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.fsync(dfd)
-    fd = os.open(serial, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+def marker_contents(dfd, name, *, sync=False):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    except FileNotFoundError:
+        return None
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
-        return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                and info.st_uid == os.geteuid() and not info.st_mode & 0o022
-                and stream.read(34) == operation.encode("ascii") + b"\n")
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or info.st_mode & 0o022):
+            raise Invalid("unverified marker")
+        raw = stream.read(34)
+        if not re.fullmatch(rb"[a-f0-9]{32}\n", raw):
+            raise Invalid("unverified marker")
+        if sync:
+            os.fsync(stream.fileno())
+        return raw[:-1].decode("ascii")
+
+
+def durable_marker(dfd, name, operation):
+    if marker_contents(dfd, name, sync=True) != operation:
+        return False
+    os.fsync(dfd)
+    return True
+
+
+def restore_receipt(serial, operation):
+    # OpenVPN's directory CRL only tests the exact decimal serial filename.
+    return f"restored-{serial}-{operation}"
+
+
+def marker(dfd, serial, operation, *, create=False):
+    existing = marker_contents(dfd, serial)
+    if not create:
+        return existing == operation
+    if existing is not None:
+        return existing == operation and durable_marker(dfd, serial, operation)
+    temporary = f"pending-{secrets.token_hex(16)}"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o640, dir_fd=dfd)
+    try:
+        # Publish only a complete marker. All controller writers hold the
+        # directory lock, so another operation cannot replace this serial.
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(operation.encode("ascii") + b"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        existing = marker_contents(dfd, serial)
+        if existing is not None:
+            return existing == operation and durable_marker(dfd, serial, operation)
+        os.rename(temporary, serial, src_dir_fd=dfd, dst_dir_fd=dfd)
+        os.fsync(dfd)
+        return marker_contents(dfd, serial) == operation
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
 
 
 # Deliberately narrow server profiles: no nested configs, runtime scripts other
@@ -226,6 +305,22 @@ class DaemonProfile:
         raw, updated = pinned_file(self.path, self.digest)
         parse_server_config(raw, *self.parameters)
         return updated
+
+    def wait_ready(self):
+        # /proc start time is rounded down to boot clock ticks. Age the pinned
+        # file before spawning OpenVPN instead of accepting a post-start change.
+        hz = os.sysconf("SC_CLK_TCK")
+        tick = (10**9 + hz - 1) // hz
+        margin = 2 * tick + PROFILE_CLOCK_MARGIN_NS
+        deadline = time.monotonic() + PROFILE_READY_SECONDS
+        while True:
+            age = time.time_ns() - self.config()
+            if age >= margin:
+                return
+            delay = (margin - age) / 10**9
+            if time.monotonic() + delay > deadline:
+                raise Invalid("OpenVPN profile clock has not settled")
+            time.sleep(delay)
 
     def attest(self, conn):
         # Linux kernel identifies the process owning *this very connection*.
@@ -384,7 +479,12 @@ class Control:
     def run(self, endpoint, obj):
         data = inventory(self.path, self.generation)
         if endpoint == "/v1/binding":
-            fields(obj, "asset_id asset_name")
+            if isinstance(obj, dict) and "account" in obj:
+                fields(obj, "asset_id asset_name account")
+                if not match(SLUG, obj["account"]):
+                    raise Invalid("invalid binding account")
+            else:
+                fields(obj, "asset_id asset_name")
             asset(obj)
             wanted = obj
         else:
@@ -395,39 +495,113 @@ class Control:
                 raise Invalid("invalid request identity")
             validate_binding(obj["binding"])
             wanted = obj["binding"]
+        bindings = [b for b in data["bindings"] if all(b[k] == v for k, v in wanted.items())]
+        if len(bindings) != 1:
+            raise Invalid("binding unavailable")
+        binding = bindings[0]
+        result = dict(profile=PROFILE, server=data["server"], generation=self.generation,
+                      binding=binding)
+        if endpoint == "/v1/binding":
+            return result
+        operation = obj["operation_id"]
+        action = endpoint.removeprefix("/v1/")
+        handler = {"revoke": self.revoke, "disconnect": self.disconnect,
+                   "status": self.status, "restore": self.restore}[action]
         dfd = directory(self.revoked)
         try:
-            binding = next((b for b in data["bindings"]
-                            if all(b[k] == v for k, v in wanted.items())), None)
-            if binding is None:
-                raise Invalid("binding unavailable")
-            result = dict(profile=PROFILE, server=data["server"], generation=self.generation,
-                          binding=binding)
-            if endpoint == "/v1/binding":
-                return result
-            serial, operation = binding["serial"], obj["operation_id"]
-            result["operation_id"] = operation
-            if endpoint == "/v1/revoke":
-                try:
-                    with Management(self.management, self.profile) as control:
-                        control.clients(binding["account"])
-                        try:
-                            state = "revoked" if marker(dfd, serial, operation, create=True) else "revoke_unknown"
-                        except OSError:
-                            state = "revoke_unknown"
-                except (Invalid, OSError, UnicodeError, csv.Error):
-                    state = "not_revoked"  # No write attempted.
-            else:
-                state = "session_unknown"
-                try:
-                    if marker(dfd, serial, operation):
-                        with Management(self.management, self.profile) as control:
-                            state = control.disconnect(binding["account"], lambda: marker(dfd, serial, operation))
-                except (Invalid, OSError, UnicodeError, csv.Error):
-                    pass
-            return dict(result, state=state)
+            fcntl.flock(dfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            state, reason = handler(dfd, binding, operation)
         finally:
             os.close(dfd)
+        report(action, state, reason, operation)
+        return dict(result, operation_id=operation, state=state)
+
+    def revoke(self, dfd, binding, operation):
+        serial = binding["serial"]
+        try:
+            with Management(self.management, self.profile) as control:
+                control.clients(binding["account"])
+                try:
+                    if marker_contents(dfd, restore_receipt(serial, operation)) is not None:
+                        return "not_revoked", "already_restored"
+                    if marker(dfd, serial, operation, create=True):
+                        return "revoked", None
+                    return "not_revoked", "foreign_block"
+                except (Invalid, OSError):
+                    return "revoke_unknown", "marker_write_unverified"
+        except MANAGEMENT_ERRORS as error:
+            return "not_revoked", management_reason(error)
+
+    def disconnect(self, dfd, binding, operation):
+        serial = binding["serial"]
+        try:
+            if marker_contents(dfd, restore_receipt(serial, operation)) is not None:
+                return "session_unknown", "operation_already_restored"
+            if not durable_marker(dfd, serial, operation):
+                return "session_unknown", "own_block_missing"
+        except (Invalid, OSError):
+            return "session_unknown", "marker_read_unverified"
+        try:
+            with Management(self.management, self.profile) as control:
+                state = control.disconnect(binding["account"], lambda: marker(dfd, serial, operation))
+        except MANAGEMENT_ERRORS as error:
+            return "session_unknown", management_reason(error)
+        return state, "session_result_unverified" if state == "session_unknown" else None
+
+    def status(self, dfd, binding, operation):
+        serial = binding["serial"]
+        try:
+            with Management(self.management, self.profile) as control:
+                try:
+                    owner = marker_contents(dfd, serial)
+                    if owner is not None and owner != operation:
+                        return "foreign_block", "foreign_block"
+                    receipt_name = restore_receipt(serial, operation)
+                    receipt = marker_contents(dfd, receipt_name)
+                    if owner is None and receipt is None:
+                        return "clear", None
+                    if owner is None and durable_marker(dfd, receipt_name, operation):
+                        return "restored", None
+                    if receipt is not None or not durable_marker(dfd, serial, operation):
+                        return "status_unknown", "marker_or_receipt_unverified"
+                except (Invalid, OSError):
+                    return "status_unknown", "marker_read_unverified"
+                try:
+                    sessions = control.clients(binding["account"])
+                except MANAGEMENT_ERRORS as error:
+                    return "blocked_session_unknown", management_reason(error)
+                if len(sessions) > 1:
+                    return "blocked_session_unknown", "ambiguous_session"
+                return ("blocked_session_active" if sessions else "blocked_session_absent"), None
+        except MANAGEMENT_ERRORS as error:
+            return "status_unknown", management_reason(error)
+
+    def restore(self, dfd, binding, operation):
+        serial = binding["serial"]
+        receipt = restore_receipt(serial, operation)
+        try:
+            with Management(self.management, self.profile):
+                try:
+                    owner = marker_contents(dfd, serial)
+                    previous = marker_contents(dfd, receipt)
+                    if owner is None and previous == operation:
+                        if durable_marker(dfd, receipt, operation):
+                            return "restored", None
+                        return "restore_unknown", "receipt_unverified"
+                    if owner != operation:
+                        return "restore_rejected", "own_block_missing"
+                    if previous is not None:
+                        return "restore_unknown", "receipt_unverified"
+                    # The exact block moves to a durable receipt in one
+                    # rename. A retry can prove the move after a lost reply.
+                    os.rename(serial, receipt, src_dir_fd=dfd, dst_dir_fd=dfd)
+                    if marker_contents(dfd, serial) is None and durable_marker(dfd, receipt, operation):
+                        return "restored", None
+                    return "restore_unknown", "restore_verification_failed"
+                except (Invalid, OSError):
+                    return "restore_unknown", "restore_verification_failed"
+        except MANAGEMENT_ERRORS as error:
+            return "restore_rejected", management_reason(error)
 
 
 class Request(BaseHTTPRequestHandler):
@@ -457,9 +631,11 @@ class Request(BaseHTTPRequestHandler):
                 raise Invalid("incomplete body")
             request = decode(raw)
             result = self.server.control.run(self.path, request)
-        except (ValueError, UnicodeError, RecursionError):
+        except (ValueError, RecursionError):
+            report(self.path.removeprefix("/v1/"), "rejected", "request_not_verified")
             return self.reply(409, {"error": "request_not_verified"})
         except OSError:
+            report(self.path.removeprefix("/v1/"), "unavailable", "service_io")
             return self.reply(503, {"error": "service_unavailable"})
         self.reply(200, result)
 
@@ -475,7 +651,7 @@ class PrivateServer(HTTPServer):
             raise
 
     def handle_error(self, *_):
-        pass
+        report("http", "unavailable", "connection_error")
 
 
 def private_ip(value):
@@ -489,25 +665,33 @@ def main():
     subs = parser.add_subparsers(dest="mode", required=True)
     server = subs.add_parser("serve")
     verifier = subs.add_parser("verify-peer")
-    for sub in (server, verifier):
+    preflight = subs.add_parser("check-launch")
+    for sub in (server, verifier, preflight):
         sub.add_argument("inventory")
         sub.add_argument("generation")
         sub.add_argument("revoked")
     verifier.add_argument("depth")
     verifier.add_argument("subject")  # supplied by OpenVPN; never used as identity
-    for name in ("management", "bind", "cert", "key", "ca",
-                 "server-config", "server-config-sha256", "openvpn-binary"):
+    for sub in (server, preflight):
+        for name in ("management", "server-config", "server-config-sha256", "openvpn-binary"):
+            sub.add_argument("--" + name, required=True)
+    for name in ("bind", "cert", "key", "ca"):
         server.add_argument("--" + name, required=True)
     server.add_argument("--port", type=int, required=True)
     a = parser.parse_args()
+    if a.mode != "verify-peer":
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     try:
         if a.mode == "verify-peer":
             return 0 if verify_peer(a.inventory, a.generation, a.revoked, a.depth, os.environ) else 1
-        if not private_ip(a.bind) or not 1024 <= a.port <= 65535:
-            raise Invalid("invalid private listen address")
         profile = DaemonProfile(a.server_config, a.server_config_sha256, a.openvpn_binary,
                                 a.inventory, a.generation, a.revoked, a.management)
         control = Control(a.inventory, a.generation, a.revoked, a.management, profile)
+        if a.mode == "check-launch":
+            profile.wait_ready()
+            return 0
+        if not private_ip(a.bind) or not 1024 <= a.port <= 65535:
+            raise Invalid("invalid private listen address")
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.minimum_version = ssl.TLSVersion.TLSv1_2
         tls.load_cert_chain(a.cert, a.key)
@@ -516,7 +700,9 @@ def main():
         with PrivateServer((a.bind, a.port), Request) as daemon:
             daemon.tls, daemon.control = tls, control
             daemon.serve_forever()
-    except (ValueError, OSError, RecursionError):
+    except (ValueError, OSError, RecursionError) as error:
+        if a.mode != "verify-peer":
+            report(a.mode, "unavailable", management_reason(error))
         return 1
     return 0
 
