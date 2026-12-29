@@ -141,6 +141,29 @@ def test_changed_enrolment_and_operator_role_prevent_old_approval(client, db_ses
     assert not effect_calls(server) and db_session.scalars(select(ResponseAction)).first() is None
 
 
+@pytest.mark.parametrize("error,expected", [
+    (vpn_control.VPNControlError, "Не удалось связаться с контроллером VPN"),
+    (vpn_control.VPNControlRejected, "Не подтверждена привязка актива и сертификата"),
+])
+def test_unavailable_vpn_controller_cannot_prepare_or_dispatch(
+        client, db_session, server, monkeypatch, error, expected):
+    incident_id = seed_incident(db_session, critical=False, actions=("terminate_vpn",))
+
+    def fail_on_binding(operation, fields):
+        assert operation == "binding"
+        raise error
+
+    monkeypatch.setattr(vpn_control, "_request", fail_on_binding)
+    prepared = prepare(client, incident_id, action="terminate_vpn")
+    assert prepared.status_code == 200
+    assert prepared.json()["plan"] is None
+    execution = prepared.json()["execution"]
+    assert execution["state"] == "not_started"
+    assert execution["result"].startswith(expected)
+    assert db_session.scalars(select(ResponseAction)).first() is None
+    assert history(db_session, incident_id)[-1] == "response_plan_not_prepared"
+
+
 def test_old_previews_blocked_and_legacy_actions_remain_visible(client, db_session, mock_api, server):
     from tests.test_execution import add_playbook
     incident_id, _ = setup(client, db_session, server)

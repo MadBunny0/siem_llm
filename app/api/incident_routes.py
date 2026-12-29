@@ -38,7 +38,7 @@ from app.services.response_plans import (
 from app.services.network_zones import resolve_source_zones
 from app.services.llm_contract import incident_source_cause
 from app.services.triage_artifacts import ensure_triage_route, final_view, prepare_triage_route
-from app.services.vpn_control import VPN_ACTION, VPNControlError, ensure_vpn_route, prepare_vpn_route
+from app.services.vpn_control import VPN_ACTION, VPNControlError, VPNControlRejected, ensure_vpn_route, prepare_vpn_route
 from app.services.vpn_lifecycle import VPNAttemptUnavailable, VPNLifecycleConflict, operate_vpn
 
 router = APIRouter()
@@ -346,8 +346,10 @@ def prepare_action(
                 route = prepare_triage_route(scope)
             else:
                 route = prepare_route(scope)
-        except VPNControlError:
+        except VPNControlRejected:
             reason = "Не подтверждена привязка актива и сертификата у настроенного VPN-сервера."
+        except VPNControlError:
+            reason = "Не удалось связаться с контроллером VPN или подтвердить его ответ. Команда не отправлена."
         except PlanUnavailable as exc:
             reason = str(exc)
         else:

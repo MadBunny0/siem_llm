@@ -155,7 +155,7 @@ def prepare_vpn_route(scope: dict) -> dict:
     })
     route = {"scope": scope, "vpn": identity, "vpn_endpoint": endpoint}
     if not valid_vpn_route(route) or identity["server"] != settings.vpn_control_server_id:
-        raise VPNControlError
+        raise VPNControlRejected
     return route
 
 
