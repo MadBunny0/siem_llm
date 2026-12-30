@@ -262,6 +262,46 @@ def _evidence_request(context: dict) -> bool:
     )
 
 
+_SOURCE_ALERT_GUIDANCE = """
+Если есть source_alert, сверь конкретное условие source_alert.query с полем
+наблюдаемой записи. В explanation укажи предикат, точное имя поля и короткую
+дословную цитату. Если совпадение нельзя проверить по доступной записи,
+сообщи, что совпадение не установлено. Проверь альтернативы запроса отдельно.
+Разделяй совпадение условия, наблюдаемое действие и подтверждение угрозы.
+Совпадение строки внутри идентификатора само по себе не подтверждает действие.
+source_alert.note и title описывают правило, а risk_score и severity относятся
+к оценке источника. Не переноси примеры из правила в наблюдения.
+Родительский процесс — контекст той же записи. Повтор записи не является
+независимым наблюдением. Указывай сетевой источник только при наличии
+соответствующих данных в записи.
+"""
+
+
+def _full_event_context(events: list, *, include_source_alerts: bool) -> list:
+    """Keep replay evidence in the Ollama full prompt and bound the raw event budget."""
+    budget = 24_000
+    prepared = []
+    for event in events:
+        if not isinstance(event, dict) or "source_alert" not in event:
+            prepared.append(event)
+            continue
+
+        event = dict(event)
+        raw_event = event.pop("raw_event", None)
+        if not include_source_alerts:
+            event.pop("source_alert")
+        elif raw_event is not None:
+            size = len(json.dumps(raw_event, ensure_ascii=False))
+            if size <= budget:
+                budget -= size
+                event["raw_event"] = raw_event
+                event.pop("ecs", None)
+            else:
+                event["raw_event_omitted"] = True
+        prepared.append(event)
+    return prepared
+
+
 def render_full_prompt(context: dict) -> str:
     """Полный текст запроса к модели: системный промпт + префикс + контекст.
 
@@ -281,8 +321,16 @@ def render_full_prompt(context: dict) -> str:
         return (f"[SYSTEM]\n{prompt}\n\n"
                 f"[USER]\n{OLLAMA_USER_PREFIX}{json.dumps(packet, ensure_ascii=False)}")
     provider_context = {key: value for key, value in context.items() if key != "import_policy_facts"}
+    source_guidance = ""
+    if isinstance(provider_context.get("events"), list):
+        events = _full_event_context(
+            provider_context["events"], include_source_alerts=settings.llm_provider == "ollama",
+        )
+        provider_context["events"] = events
+        if any(isinstance(event, dict) and event.get("source_alert") for event in events):
+            source_guidance = _SOURCE_ALERT_GUIDANCE
     return (
-        f"[SYSTEM]\n{SYSTEM_PROMPT}\n\n"
+        f"[SYSTEM]\n{SYSTEM_PROMPT}{source_guidance}\n\n"
         f"[USER]\n{USER_PROMPT_PREFIX}{json.dumps(provider_context, ensure_ascii=False, default=str)}"
     )
 

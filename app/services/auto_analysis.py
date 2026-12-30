@@ -132,6 +132,25 @@ _ECS_MAX_DEPTH = 6
 _ECS_KEEP = ("rule", "agent", "data", "full_log", "decoder", "location")
 
 
+_SOURCE_ALERT_FIELDS = ("query", "message", "note", "title", "risk_score", "severity")
+
+
+def _source_alert_context(raw: dict) -> dict:
+    """Keep the upstream rule and rating separate from the SIEM assessment."""
+    if not isinstance(raw, dict):
+        return {}
+    query = raw.get("query")
+    if not isinstance(query, str) or not query.strip():
+        return {}
+
+    source_alert = {
+        key: raw[key][:6000] for key in _SOURCE_ALERT_FIELDS if isinstance(raw.get(key), str)
+    }
+    if type(raw.get("risk_score")) in (int, float):
+        source_alert["risk_score"] = raw["risk_score"]
+    return {"source_alert": source_alert, "raw_event": raw}
+
+
 def _curate_ecs(raw: dict) -> dict | None:
     """Белый список полей алерта для контекста LLM (stage-24).
 
@@ -260,6 +279,7 @@ async def _run_incident_analysis(
                 # исходный JSON Wazuh/Elastic — только доказательные поля
                 # (_curate_ecs, stage-24), длинные строки обрезаются (_trim_ecs)
                 "ecs": _trim_ecs(_curate_ecs(e.raw_data)),
+                **_source_alert_context(e.raw_data),
             }
             for e in context_events
         ],

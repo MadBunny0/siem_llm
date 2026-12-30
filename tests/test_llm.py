@@ -316,3 +316,70 @@ def test_analyze_incident_non_object_json_raises(monkeypatch):
 
     with pytest.raises(llm.LLMResponseValidationError):
         asyncio.run(llm.analyze_incident({"id": 4, "events": [{"event_id": 5, "id": 5, "event_type": "change", "message": "Synthetic"}]}))
+
+
+def test_full_ollama_prompt_keeps_source_alert_separate(monkeypatch):
+    from app.services import llm
+    from app.services.auto_analysis import _source_alert_context
+
+    monkeypatch.setattr(settings, "llm_provider", "ollama")
+    alert = {
+        "query": "http.response.status_code: 415",
+        "message": "HTTP request returned 415",
+        "note": "Check why the request was rejected.",
+        "title": "HTTP alert",
+        "risk_score": 47,
+        "severity": "medium",
+        "manager": {"name": "stand"},
+    }
+    event = {**_source_alert_context(alert), "ecs": {"full_log": alert["message"]}}
+    context = {"risk_score": 76, "severity": "high", "events": [event]}
+
+    system, user = llm._split_full_prompt(llm.render_full_prompt(context))
+    delivered = json.loads(user.removeprefix(llm.USER_PROMPT_PREFIX))
+
+    assert delivered["risk_score"] == 76
+    assert delivered["severity"] == "high"
+    assert delivered["events"] == [{
+        "source_alert": {key: value for key, value in alert.items() if key != "manager"},
+        "raw_event": alert,
+    }]
+    assert "source_alert.query" in system
+    assert "ecs" in event
+    assert _source_alert_context({"message": "ordinary Wazuh alert"}) == {}
+
+
+def test_full_ollama_prompt_marks_raw_events_over_the_shared_budget(monkeypatch):
+    from app.services import llm
+    from app.services.auto_analysis import _source_alert_context
+
+    monkeypatch.setattr(settings, "llm_provider", "ollama")
+    raw = {"query": "message:test", "message": "test", "large": "x" * 13_000}
+    event = {**_source_alert_context(raw), "ecs": {"full_log": "fallback"}}
+    _, user = llm._split_full_prompt(
+        llm.render_full_prompt({"severity": "medium", "events": [event, event]}),
+    )
+    first, second = json.loads(user.removeprefix(llm.USER_PROMPT_PREFIX))["events"]
+
+    assert first["raw_event"] == raw
+    assert second["raw_event_omitted"] is True
+    assert "raw_event" not in second
+    assert second["source_alert"]["query"] == raw["query"]
+    assert second["ecs"] == {"full_log": "fallback"}
+
+
+@pytest.mark.parametrize(("provider", "severity"), [
+    ("ollama", "low"), ("openai", "low"), ("openai", "medium"),
+])
+def test_replay_does_not_expand_evidence_selection_or_external_prompt(monkeypatch, provider, severity):
+    from app.services import llm
+    from app.services.auto_analysis import _source_alert_context
+
+    monkeypatch.setattr(settings, "llm_provider", provider)
+    monkeypatch.setattr(settings, "ollama_model", "glm-4.6" if provider == "openai" else "qwen3")
+    event = {"event_id": 7, "event_type": "change", "message": "observed message", "ecs": {"rule": {}}}
+    raw = {"query": "message:synthetic", "message": "synthetic"}
+    context = {"severity": severity, "events": [event]}
+    replay_context = {**context, "events": [{**event, **_source_alert_context(raw)}]}
+
+    assert llm.render_full_prompt(replay_context) == llm.render_full_prompt(context)
