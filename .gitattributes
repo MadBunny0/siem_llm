@@ -4,3 +4,5 @@
 # («bad interpreter») при повторном checkout.
 *.sh text eol=lf
 /vpn/openvpn_control.py text eol=lf
+/wazuh/ar/siem-triage-linux.py text eol=lf
+/wazuh/triage-return/siem-triage-send.py text eol=lf
