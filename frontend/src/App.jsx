@@ -26,7 +26,7 @@ import PlaybooksView from './components/PlaybooksView.jsx';
 // stage-23 (реальные реакции через Wazuh active response): вкладка «Реакции (ВМ)»
 import ResponsesView from './components/ResponsesView.jsx';
 import { request } from './api.js';
-import { AssessmentEvidence, FailedAnalysis, SourceReportedCause } from './components/AssessmentEvidence.jsx';
+import { AssessmentEvidence, SourceAlertEvidence, FailedAnalysis, SourceReportedCause } from './components/AssessmentEvidence.jsx';
 import { ActionPlanPreview } from './components/ActionPlanPreview.jsx';
 import { VpnAccess } from './components/VpnAccess.jsx';
 import { TriageArtifacts, TRIAGE_PROFILE } from './components/TriageArtifacts.jsx';
@@ -768,6 +768,10 @@ export default function App({ user, onLogout }) {
                       )}
                     </span>
                   </div>
+                  <SourceAlertEvidence evidence={
+                    analysis?.response_raw?.recommendation?.source_alert_evidence ||
+                    analysis?.recommendation?.source_alert_evidence
+                  } />
                   {evidenceAssessment ? (
                     <>
                     {/* Консультативный вердикт модели — тем же бейджем, что и в обычном анализе */}

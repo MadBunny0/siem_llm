@@ -340,10 +340,10 @@ def test_full_ollama_prompt_keeps_source_alert_separate(monkeypatch):
 
     assert delivered["risk_score"] == 76
     assert delivered["severity"] == "high"
-    assert delivered["events"] == [{
-        "source_alert": {key: value for key, value in alert.items() if key != "manager"},
-        "raw_event": alert,
-    }]
+    [delivered_event] = delivered["events"]
+    assert delivered_event["source_alert"] == {key: value for key, value in alert.items() if key != "manager"}
+    assert delivered_event["raw_event"] == alert
+    assert delivered_event["source_check"]["state"] == "unverifiable"
     assert "source_alert.query" in system
     assert "ecs" in event
     assert _source_alert_context({"message": "ordinary Wazuh alert"}) == {}
@@ -369,15 +369,15 @@ def test_full_ollama_prompt_marks_raw_events_over_the_shared_budget(monkeypatch)
 
 
 @pytest.mark.parametrize(("provider", "severity"), [
-    ("ollama", "low"), ("openai", "low"), ("openai", "medium"),
+    ("ollama", "low"), ("openai", "medium"),
 ])
 def test_replay_does_not_expand_evidence_selection_or_external_prompt(monkeypatch, provider, severity):
     from app.services import llm
     from app.services.auto_analysis import _source_alert_context
 
     monkeypatch.setattr(settings, "llm_provider", provider)
-    monkeypatch.setattr(settings, "ollama_model", "glm-4.6" if provider == "openai" else "qwen3")
-    event = {"event_id": 7, "event_type": "change", "message": "observed message", "ecs": {"rule": {}}}
+    monkeypatch.setattr(settings, "ollama_model", "qwen3")
+    event = {"id": 7, "event_type": "change", "message": "observed message", "ecs": {"rule": {}}}
     raw = {"query": "message:synthetic", "message": "synthetic"}
     context = {"severity": severity, "events": [event]}
     replay_context = {**context, "events": [{**event, **_source_alert_context(raw)}]}

@@ -1,7 +1,7 @@
 import React from 'react';
 import { render, screen } from '@testing-library/react';
 import { expect, it } from 'vitest';
-import { AssessmentEvidence } from './AssessmentEvidence.jsx';
+import { AssessmentEvidence, SourceAlertEvidence } from './AssessmentEvidence.jsx';
 
 const evidence = { event_id: 7, event_type: 'qa', message: '  Строки отклонены из-за пустого поля версии.  ' };
 it('displays the exact reported fragment without independently confirming it', () => {
@@ -26,4 +26,17 @@ it('shows the verified GLM selection without duplicating or independently confir
   expect(screen.getByText('Модель выделила ту же причину.')).toBeVisible();
   expect(screen.getAllByText(cause.quote, {exact:true})).toHaveLength(1);
   expect(screen.queryByLabelText('Непроверенная оценка провайдера')).toBeNull();
+});
+
+
+it('shows verified source predicates and flags uncheckable events separately', () => {
+  render(<SourceAlertEvidence evidence={[
+    {event_id: 7, state: 'matched', matches: [
+      {predicate: 'http.response.status_code: 415', field_path: 'http.response.status_code', quote: '415'},
+    ]},
+    {event_id: 8, state: 'unverifiable', matches: []},
+  ]} />);
+  expect(screen.getByText('http.response.status_code: 415')).toBeVisible();
+  expect(screen.getByText('http.response.status_code')).toBeVisible();
+  expect(screen.getByText(/Событие #8.*Совпадение не удалось проверить/)).toBeVisible();
 });

@@ -10,6 +10,7 @@ from app.config import settings
 from app.models import Analysis, CorrelationRule, Incident
 from app.api.common import _not_executed, _validate_with_playbook
 from app.services.audit import audit
+from app.services.source_alerts import check_source_query
 from app.services.llm import LLMResponseValidationError, analyze_incident, render_full_prompt
 from app.services.import_policy import check_model_verdict, model_facts
 from app.services.llm_contract import ZAI_EVIDENCE_SOURCE, incident_source_cause
@@ -132,15 +133,14 @@ _ECS_MAX_DEPTH = 6
 _ECS_KEEP = ("rule", "agent", "data", "full_log", "decoder", "location")
 
 
-_SOURCE_ALERT_FIELDS = ("query", "message", "note", "title", "risk_score", "severity")
+_SOURCE_ALERT_FIELDS = ("query", "message", "event.original", "note", "title", "risk_score", "severity")
 
 
 def _source_alert_context(raw: dict) -> dict:
     """Keep the upstream rule and rating separate from the SIEM assessment."""
     if not isinstance(raw, dict):
         return {}
-    query = raw.get("query")
-    if not isinstance(query, str) or not query.strip():
+    if "query" not in raw:
         return {}
 
     source_alert = {
@@ -148,7 +148,11 @@ def _source_alert_context(raw: dict) -> dict:
     }
     if type(raw.get("risk_score")) in (int, float):
         source_alert["risk_score"] = raw["risk_score"]
-    return {"source_alert": source_alert, "raw_event": raw}
+    if "event.original" not in source_alert:
+        original = raw.get("event")
+        if isinstance(original, dict) and isinstance(original.get("original"), str):
+            source_alert["event.original"] = original["original"][:6000]
+    return {"source_alert": source_alert, "raw_event": raw, "source_check": check_source_query(raw)}
 
 
 def _curate_ecs(raw: dict) -> dict | None:
@@ -334,6 +338,13 @@ async def _run_incident_analysis(
                "current_status": incident.status, "initiated_by": initiated_by},
               db=db, incident_id=incident_id)
         return {"incident_id": incident_id, "skipped": "incident_status_changed"}
+
+    source_alert_evidence = [
+        {"event_id": entry["id"], **entry["source_check"]}
+        for entry in context["events"] if "source_check" in entry
+    ]
+    if source_alert_evidence:
+        recommendation["source_alert_evidence"] = source_alert_evidence
 
     if incident.severity != "low":
         # Механизм автоанализа с автоповышением — только для low. Остальные уровни

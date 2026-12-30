@@ -218,3 +218,35 @@ def test_verdict_reason_is_optional_and_always_bounded_text():
         parse_evidence_selection(
             json.dumps({**base, "unrequested_field": "x"}), [7], {7: "log line"}, offered_facts=offered,
         )
+
+
+def test_replay_stores_source_check_separately_from_full_glm_verdict(
+    client, db_session, engine, monkeypatch, wazuh_mock,
+):
+    from app.models import Event
+
+    seed_rule(db_session)
+    captures = []
+    calls = _zai_full(monkeypatch, engine, capture=captures)
+    alert = {
+        **make_alert(), "query": "http.response.status_code: 415",
+        "source_event": {"http": {"response": {"status_code": 415}}},
+        "note": "opaque-internal-note", "full_log": "opaque-internal-log", "severity": "medium", "risk_score": 23,
+    }
+    incident_id = client.post(f"{API}/ingest/wazuh", json=alert).json()["incident_id"]
+    path = f"{API}/incidents/{incident_id}"
+    event = db_session.scalar(select(Event).where(Event.raw_message == alert["full_log"]))
+    assert event.raw_data["note"] == alert["note"]
+    response = client.post(path + "/analyze")
+    assert response.status_code == 200
+    assert client.get(path + f"/analysis-jobs/{response.json()['job_id']}").json()["state"] == "completed"
+    assert len(calls) == 1
+    assert "opaque-internal" not in repr(captures)
+    stored = client.get(path).json()["analyses"][0]["response_raw"]["recommendation"]
+    assert stored["source_alert_evidence"] == [{
+        "event_id": event.id, "state": "matched",
+        "matches": [{"predicate": alert["query"], "field_path": "http.response.status_code",
+                     "quote": "415", "operator": "equals"}],
+    }]
+    assert stored["verdict"] == "True Positive"
+    assert not wazuh_mock.requests

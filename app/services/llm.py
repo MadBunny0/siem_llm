@@ -4,6 +4,7 @@ import json
 import httpx
 
 from app.config import settings
+from app.services.source_alerts import cloud_source_context
 from app.services.llm_contract import (
     LIST_KEYS as LIST_KEYS,
     LLMResponseValidationError as LLMResponseValidationError,
@@ -290,6 +291,7 @@ def _full_event_context(events: list, *, include_source_alerts: bool) -> list:
         raw_event = event.pop("raw_event", None)
         if not include_source_alerts:
             event.pop("source_alert")
+            event.pop("source_check", None)
         elif raw_event is not None:
             size = len(json.dumps(raw_event, ensure_ascii=False))
             if size <= budget:
@@ -302,6 +304,73 @@ def _full_event_context(events: list, *, include_source_alerts: bool) -> list:
     return prepared
 
 
+_CLOUD_SOURCE_GUIDANCE = """
+В этом запросе только разрешённые для передачи наблюдения. source_check —
+результат локальной сверки SIEM. Предикат, путь и цитату из matches передавай
+дословно, когда описываешь причину срабатывания. При отсутствии matches
+объясни, что совпадение не подтверждено доступными тебе данными.
+Опиши фактическое наблюдение отдельно от совпадения условия и от вердикта.
+Совпадение строки внутри непрозрачного поля само по себе не доказывает
+запуск инструмента или компрометацию. parent_process — контекст той же записи.
+Запись с reported_replay_copy помечена как повтор, не считай её независимым
+наблюдением. Не придумывай адрес, зону, пользователя или итог выполнения,
+если эти сведения отсутствуют. source_alert содержит оценку исходного
+правила, severity и risk_score верхнего уровня рассчитаны SIEM.
+"""
+
+
+_CLOUD_SOURCE_FULL_PROMPT = """Разбери учебный инцидент SIEM по наблюдениям в полученном JSON.
+Отвечай по-русски, верни один JSON-объект. Заполни verdict
+(True Positive, False Positive или Pending), summary (1–2 предложения о
+наблюдении), category, confidence_percent (целое 0–100), recommended_action
+(monitor или collect_evidence) и списки: """ + ", ".join(LIST_KEYS) + """;
+если список неприменим, верни []. Ссылайся на значение id, а не порядковый
+номер строки. В резюме не перечисляй пропущенные поля.
+Для HTTP-кода описывай наблюдаемый ответ без реконструкции запроса.
+Для наблюдаемого find с setuid_mode_filter опиши поиск файлов с SUID
+и учитывай родительский процесс как контекст, а не отдельное событие.
+Если наблюдение ограничено opaque_string_match, верни Pending. Назови
+совпадение строки, не называй его признаком запуска инструмента, подделки
+билета или атаки. Рекомендации должны соответствовать наблюдениям.
+""" + _CLOUD_SOURCE_GUIDANCE
+
+
+def _check_cloud_replay_verdict(result: dict, cloud: dict | None) -> dict:
+    if cloud is None or any(event.get("observations") for event in cloud["events"]):
+        return result
+    matches = [
+        match for event in cloud["events"] for match in event.get("source_check", {}).get("matches", [])
+    ]
+    if not matches or any(match["evidence_kind"] != "opaque_string_match" for match in matches):
+        return result
+
+    summary = "SIEM подтвердила совпадение строки в непрозрачном поле записи. Для вывода о компрометации требуется отдельное наблюдение."
+    guarded = parse_full_analysis(json.dumps({
+        "verdict": "Pending", "summary": summary, "category": "monitor", "recommended_action": "monitor",
+        "recommendations": [],
+    }))
+    guarded["source_verdict_check"] = {"state": "opaque_match_only", "model_verdict": result["verdict"]}
+    return guarded
+
+
+def _llm_evidence_packet(context: dict, *, zai: bool, cloud: dict | None) -> list[dict]:
+    if cloud is None:
+        return _evidence_packet(context, include_policy=zai, with_origin=zai)
+
+    events = cloud["events"]
+    candidates = events[-_MAX_EVIDENCE_EVENTS:]
+    anchor = context.get("formation_anchor_event_id")
+    if type(anchor) is int and all(event["id"] != anchor for event in candidates):
+        trigger = next((event for event in events if event["id"] == anchor), None)
+        if trigger is not None:
+            candidates = [trigger, *candidates[-(_MAX_EVIDENCE_EVENTS - 1):]]
+    return [
+        {"event_id": event["id"], "event_type": "", "message": "",
+         **{key: value for key, value in event.items() if key != "id"}}
+        for event in candidates
+    ]
+
+
 def render_full_prompt(context: dict) -> str:
     """Полный текст запроса к модели: системный промпт + префикс + контекст.
 
@@ -311,15 +380,24 @@ def render_full_prompt(context: dict) -> str:
     инструкции») + JSON контекста инцидента.
     """
     zai = _uses_zai()
+    cloud = cloud_source_context(context) if zai else None
     if _evidence_request(context):
-        events = _evidence_packet(context, include_policy=zai, with_origin=zai)
+        events = _llm_evidence_packet(context, zai=zai, cloud=cloud)
         claims = source_cause_candidates(events)
         if zai:
             claims = [{"candidate_index": index, **claim} for index, claim in enumerate(claims, 1)]
         packet = {"events": events, "reported_cause_candidates": claims}
         prompt = GLM_EVIDENCE_PROMPT if zai else OLLAMA_EVIDENCE_PROMPT
+        if cloud is not None:
+            packet["siem_assessment"] = {key: value for key, value in cloud.items() if key != "events"}
+            prompt += _CLOUD_SOURCE_GUIDANCE
         return (f"[SYSTEM]\n{prompt}\n\n"
                 f"[USER]\n{OLLAMA_USER_PREFIX}{json.dumps(packet, ensure_ascii=False)}")
+    if cloud is not None:
+        return (
+            f"[SYSTEM]\n{_CLOUD_SOURCE_FULL_PROMPT}\n\n"
+            f"[USER]\n{USER_PROMPT_PREFIX}{json.dumps(cloud, ensure_ascii=False)}"
+        )
     provider_context = {key: value for key, value in context.items() if key != "import_policy_facts"}
     source_guidance = ""
     if isinstance(provider_context.get("events"), list):
@@ -367,8 +445,9 @@ async def analyze_incident(incident: dict) -> dict:
         # supplied by a proxy/redirect. Never fall back to a broader prompt.
         if settings.ollama_url.rstrip('/') != _ZAI_BASE or not key:
             raise RuntimeError("Z.AI requires its standard API endpoint and a credential")
+    cloud = cloud_source_context(incident) if zai else None
     if evidence_request:
-        packet = _evidence_packet(incident, include_policy=zai, with_origin=zai)
+        packet = _llm_evidence_packet(incident, zai=zai, cloud=cloud)
         event_ids = [event["event_id"] for event in packet]
         if not event_ids:
             raise LLMResponseValidationError("No reviewable event evidence")
@@ -456,8 +535,8 @@ async def analyze_incident(incident: dict) -> dict:
 
     content = extract_zai_content(body, _ZAI_MODEL) if zai else extract_provider_content(body, openai=openai)
     if not evidence_request:
-        # полный разбор: нормализация ответа прежних версий, действия проверяет DVE
-        return parse_full_analysis(content)
+        result = parse_full_analysis(content)
+        return _check_cloud_replay_verdict(result, cloud)
 
     rows = {event["event_id"]: event for event in packet}
     choice = parse_evidence_selection(

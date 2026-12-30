@@ -10,6 +10,30 @@ export function FailedAnalysis({ error, hasHistory }) {
   );
 }
 
+export function SourceAlertEvidence({ evidence }) {
+  if (!evidence?.length) return null;
+  return (
+    <div className="analysis-block">
+      <label>Сверка с исходным правилом в SIEM</label>
+      <ul>
+        {evidence.map(event => (
+          <li key={event.event_id}>
+            Событие #{event.event_id}{' '}
+            {event.state === 'matched' ? (
+              <ul>
+                {event.matches.map((match, index) => (
+                  <li key={index}><code>{match.predicate}</code> · поле <code>{match.field_path}</code> · «{match.quote}»</li>
+                ))}
+              </ul>
+            ) : event.state === 'no_match' ? '· Совпадений в доступной записи нет' :
+              '· Совпадение не удалось проверить'}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 export function SourceReportedCause({ cause }) {
   if (!cause) return <p>Причина по этим событиям не установлена.</p>;
   return (
